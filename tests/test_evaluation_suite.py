@@ -142,14 +142,37 @@ class TestEvaluationSuiteRunner:
         report = RobbieEvaluationSuite.run_all()
 
         assert isinstance(report, SuiteReport)
-        assert report.all_passed is True
-        assert report.model.passed is True
+        assert report.model.skipped is True
+        assert report.model.passed is False
+        assert report.model.distinct_1 == 0.0
+        assert report.model.context_recall_rate == 0.0
+        assert report.all_passed is False
         assert report.research.passed is True
         assert report.computer.passed is True
 
         md = report.to_markdown()
         assert "# Project Robbie — System Evaluation Scorecard" in md
         assert "1. Conversational Model Benchmarks" in md
+        assert "SKIPPED (no model engine provided)" in md
+        assert "INCOMPLETE" in md
         assert "2. Research Pipeline Benchmarks" in md
         assert "3. Computer Awareness & Tool Safety Benchmarks" in md
-        assert "PASS ✅" in md
+
+    def test_suite_runner_with_engine_runs_model_eval(self):
+        mock_engine = MagicMock()
+        mock_engine.context = MagicMock()
+
+        def mock_respond(msg):
+            if "What is my name?" in msg:
+                return "Your name is Alex."
+            if "What is my role?" in msg:
+                return "You are a roboticist."
+            return "Transformers apply attention across tokens to compute contextual representations."
+
+        mock_engine.respond = mock_respond
+        report = RobbieEvaluationSuite.run_all(engine=mock_engine)
+
+        assert report.model.skipped is False
+        assert report.model.scenarios_tested > 0
+        assert report.model.passed is True
+        assert report.all_passed == (report.research.passed and report.computer.passed)

@@ -312,4 +312,57 @@ class TestRobbieTransformer:
         assert loss is not None
         assert loss.item() > 0.0
 
+    def test_kv_cache_matches_uncached_forward_and_generate(self):
+        """Verify KV-cached forward and generation match uncached outputs exactly."""
+        torch.manual_seed(123)
+        config = TransformerConfig(vocab_size=32, block_size=12, n_layer=2, n_head=2, n_embd=32, dropout=0.0)
+        model = RobbieTransformer(config)
+        model.eval()
+
+        # No extra cache parameters or buffers pollute saved state dicts
+        state_keys = list(model.state_dict().keys())
+        assert not any("cache" in key.lower() for key in state_keys)
+
+        full_seq = torch.randint(0, config.vocab_size, (2, 9))
+        with torch.no_grad():
+            full_logits, _ = model(full_seq)
+
+            # Prefill first 4 tokens, decode 1 token, then continue 4 tokens at once
+            logits_p, _, kv = model(full_seq[:, :4], use_cache=True)
+            logits_1, _, kv = model(full_seq[:, 4:5], past_kv=kv, use_cache=True)
+            logits_rest, _, kv = model(full_seq[:, 5:], past_kv=kv, use_cache=True)
+
+            cached_logits = torch.cat((logits_p, logits_1, logits_rest), dim=1)
+            assert torch.allclose(full_logits, cached_logits, atol=1e-5)
+            assert len(kv) == config.n_layer
+            assert kv[0][0].shape == (2, config.n_head, 9, config.n_embd // config.n_head)
+
+            # Validation errors for invalid cache length or overflow past block_size
+            with pytest.raises(ValueError, match="KV cache entries"):
+                model(full_seq[:, :1], past_kv=kv[:1], use_cache=True)
+            with pytest.raises(ValueError, match="block size"):
+                model(full_seq[:, :4], past_kv=kv, use_cache=True)
+
+        # Greedy generation across the block_size sliding-window boundary
+        prompt = torch.tensor([[1, 5, 9, 2]])
+        gen_cached = model.generate(prompt, max_new_tokens=16, temperature=0.0, use_cache=True)
+        gen_uncached = model.generate(prompt, max_new_tokens=16, temperature=0.0, use_cache=False)
+        assert torch.equal(gen_cached, gen_uncached)
+
+        # Greedy generation with repetition penalty
+        gen_rep_cached = model.generate(
+            prompt, max_new_tokens=14, temperature=0.0, repetition_penalty=1.2, use_cache=True
+        )
+        gen_rep_uncached = model.generate(
+            prompt, max_new_tokens=14, temperature=0.0, repetition_penalty=1.2, use_cache=False
+        )
+        assert torch.equal(gen_rep_cached, gen_rep_uncached)
+
+        # Prompt already longer than block_size
+        long_prompt = torch.randint(0, config.vocab_size, (1, 15))
+        assert torch.equal(
+            model.generate(long_prompt, max_new_tokens=5, temperature=0.0, use_cache=True),
+            model.generate(long_prompt, max_new_tokens=5, temperature=0.0, use_cache=False),
+        )
+
 

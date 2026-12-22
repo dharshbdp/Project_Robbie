@@ -29,12 +29,16 @@ class SafetyPolicy:
     """Enforces read-only defaults, path sandboxing, dangerous command blacklisting,
 
     and mandatory user confirmations before modifying files or executing commands.
+    Command blacklisting is defense-in-depth rather than a full shell sandbox;
+    explicit permission grants and user confirmation remain the primary gates.
     """
 
     DANGEROUS_COMMAND_PATTERNS = [
         re.compile(r"\brm\s+-[rRfF]{1,3}\b", re.IGNORECASE),
+        re.compile(r"\brm\b.*(?:^|\s)(?:-[a-zA-Z]*[rRfF][a-zA-Z]*|--recursive|--force)(?:\s|$)", re.IGNORECASE),
         re.compile(r"\bdel\s+(?:/[a-zA-Z]\s+)*[cC]:\\", re.IGNORECASE),
         re.compile(r"\brmdir\s+/[sS]\s+/[qQ]\b", re.IGNORECASE),
+        re.compile(r"\b(?:remove-item|ri|del|erase|rmdir|rd)\b.*(?:-recurse\b|/s\b)", re.IGNORECASE),
         re.compile(r"\bformat\s+[a-zA-Z]:", re.IGNORECASE),
         re.compile(r"\bmkfs\b", re.IGNORECASE),
         re.compile(r"\bdd\s+if=", re.IGNORECASE),
@@ -44,16 +48,32 @@ class SafetyPolicy:
         re.compile(r"\bnet\s+user\s+", re.IGNORECASE),
         re.compile(r"\bvssadmin\s+delete\b", re.IGNORECASE),
         re.compile(r"\breg\s+delete\b", re.IGNORECASE),
+        re.compile(r"\breg\s+add\b.*\\run\b", re.IGNORECASE),
+        re.compile(r"\b(?:invoke-expression|iex)\b", re.IGNORECASE),
+        re.compile(r"\bstart-process\b.*-verb\s+runas\b", re.IGNORECASE),
+        re.compile(
+            r"\b(?:curl|wget|iwr|invoke-webrequest|irm|invoke-restmethod)\b.*\|\s*(?:sh|bash|zsh|pwsh|powershell|iex|invoke-expression|python\d?)\b",
+            re.IGNORECASE,
+        ),
+        re.compile(r"\bcmd(?:\.exe)?\s+/[cCkK]\b", re.IGNORECASE),
+        re.compile(r"\b(?:powershell|pwsh)(?:\.exe)?\b.*\s-(?:enc|encodedcommand|command)\b", re.IGNORECASE),
+        re.compile(r"\b(?:python|python3|py)(?:\.exe)?\s+-c\b", re.IGNORECASE),
+        re.compile(r"\b(?:diskpart|bcdedit|takeown)\b", re.IGNORECASE),
+        re.compile(r"\bcipher\s+/w\b", re.IGNORECASE),
+        re.compile(r"\bicacls\b.*(?:/grant|/remove)\b", re.IGNORECASE),
+        re.compile(r"\bsc(?:\.exe)?\s+(?:delete|stop|config)\b", re.IGNORECASE),
     ]
 
     SENSITIVE_PATH_PATTERNS = [
         re.compile(r"(?:^|[/\\])\.ssh(?:[/\\]|$)", re.IGNORECASE),
         re.compile(r"(?:^|[/\\])\.aws(?:[/\\]|$)", re.IGNORECASE),
         re.compile(r"(?:^|[/\\])\.gnupg(?:[/\\]|$)", re.IGNORECASE),
+        re.compile(r"(?:^|[/\\])\.kube(?:[/\\]|$)", re.IGNORECASE),
+        re.compile(r"(?:^|[/\\])\.docker[/\\]config\.json$", re.IGNORECASE),
         re.compile(r"(?:^|[/\\])id_[a-zA-Z0-9_]+(?:\.pub)?$", re.IGNORECASE),
         re.compile(r"(?:^|[/\\])\.env(?:$|\.[a-zA-Z0-9_]+)", re.IGNORECASE),
-        re.compile(r"(?:^|[/\\])credentials(?:\.json)?$", re.IGNORECASE),
-        re.compile(r"(?:^|[/\\])secrets\.json$", re.IGNORECASE),
+        re.compile(r"(?:^|[/\\])(?:credentials(?:\.json)?|secrets\.json|\.netrc|\.npmrc|\.pypirc|\.git-credentials|login data|cookies|key4\.db|logins\.json|wallet\.dat)$", re.IGNORECASE),
+        re.compile(r"\.(?:pem|key|pfx|p12|jks|keystore|kdbx)$", re.IGNORECASE),
         re.compile(r"^[a-zA-Z]:[/\\]Windows(?:[/\\]|$)", re.IGNORECASE),
         re.compile(r"^[a-zA-Z]:[/\\]Program Files(?: \(x86\))?(?:[/\\]|$)", re.IGNORECASE),
         re.compile(r"^[a-zA-Z]:[/\\]System Volume Information(?:[/\\]|$)", re.IGNORECASE),
@@ -64,9 +84,11 @@ class SafetyPolicy:
         read_only: bool = True,
         allowed_roots: Optional[List[Union[str, Path]]] = None,
         confirm_callback: Optional[Callable[[str, Dict[str, Any]], bool]] = None,
+        allow_external_reads: bool = False,
     ):
         self.read_only = read_only
         self.allowed_roots = [Path(r).resolve() for r in (allowed_roots or [Path.cwd()])]
+        self.allow_external_reads = allow_external_reads
         self.granted_permissions: Set[PermissionLevel] = {PermissionLevel.READ_ONLY}
         if not read_only:
             self.granted_permissions.add(PermissionLevel.WORKSPACE_WRITE)
@@ -110,12 +132,18 @@ class SafetyPolicy:
         return False, None
 
     def validate_file_read(self, target_path: Union[str, Path]) -> Optional[SafetyViolation]:
-        """Validate read request."""
+        """Validate read request against sensitive-path and workspace-root rules."""
         if self.is_sensitive_path(target_path):
             return SafetyViolation(
                 action="read",
                 target=str(target_path),
                 reason="Access to sensitive system or credential path is blocked.",
+            )
+        if not self.allow_external_reads and not self.is_within_allowed_roots(target_path):
+            return SafetyViolation(
+                action="read",
+                target=str(target_path),
+                reason=f"Target path lies outside allowed workspace roots: {self.allowed_roots}",
             )
         return None
 

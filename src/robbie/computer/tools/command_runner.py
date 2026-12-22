@@ -72,6 +72,16 @@ class CommandRunner:
 
         # 2. Determine working directory
         work_dir = Path(cwd).resolve() if cwd else Path.cwd()
+        if cwd is not None and not self.policy.allow_external_reads and not self.policy.is_within_allowed_roots(work_dir):
+            return CommandToolResult(
+                success=False,
+                command=clean_cmd,
+                exit_code=-1,
+                stdout="",
+                stderr="",
+                duration_sec=0.0,
+                error=f"Working directory lies outside allowed workspace roots: {self.policy.allowed_roots}",
+            )
         if not work_dir.exists():
             return CommandToolResult(
                 success=False,
@@ -89,6 +99,7 @@ class CommandRunner:
             proc = subprocess.run(
                 clean_cmd,
                 shell=True,
+                stdin=subprocess.DEVNULL,
                 cwd=str(work_dir),
                 timeout=timeout,
                 capture_output=True,

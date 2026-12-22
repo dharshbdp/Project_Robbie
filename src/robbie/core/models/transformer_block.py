@@ -1,5 +1,6 @@
 """Transformer Block and Feed-Forward MLP for Project Robbie (Phase 3)."""
 
+from typing import Optional, Tuple, Union
 import torch
 import torch.nn as nn
 from robbie.core.models.attention import CausalSelfAttention
@@ -50,8 +51,18 @@ class TransformerBlock(nn.Module):
         self.ln_2 = nn.LayerNorm(n_embd)
         self.mlp = MLP(n_embd=n_embd, dropout=dropout)
 
-    def forward(self, x: torch.Tensor) -> torch.Tensor:
+    def forward(
+        self,
+        x: torch.Tensor,
+        past_kv: Optional[Tuple[torch.Tensor, torch.Tensor]] = None,
+        use_cache: bool = False,
+    ) -> Union[torch.Tensor, Tuple[torch.Tensor, Tuple[torch.Tensor, torch.Tensor]]]:
         # Pre-LayerNorm with residual connections
-        x = x + self.attn(self.ln_1(x))
+        if use_cache:
+            attn_out, present_kv = self.attn(self.ln_1(x), past_kv=past_kv, use_cache=True)
+            x = x + attn_out
+            x = x + self.mlp(self.ln_2(x))
+            return x, present_kv
+        x = x + self.attn(self.ln_1(x), past_kv=past_kv, use_cache=False)
         x = x + self.mlp(self.ln_2(x))
         return x

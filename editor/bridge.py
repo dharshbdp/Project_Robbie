@@ -8,6 +8,7 @@ import sys
 import json
 import os
 import contextlib
+import tempfile
 from dataclasses import asdict
 from pathlib import Path
 
@@ -17,6 +18,68 @@ sys.path.insert(0, str(PROJECT_ROOT / "src"))
 
 _cached_engine = None
 _model_info = None
+
+MAX_EXECUTE_OUTPUT_CHARS = 100_000
+MAX_EXECUTE_TIMEOUT_SEC = 30
+_SAFE_ENV_KEYS = (
+    "PATH",
+    "PATHEXT",
+    "SYSTEMROOT",
+    "SYSTEMDRIVE",
+    "WINDIR",
+    "COMSPEC",
+    "TEMP",
+    "TMP",
+    "HOME",
+    "USERPROFILE",
+    "LOCALAPPDATA",
+    "APPDATA",
+    "LANG",
+    "LC_ALL",
+    "PYTHONBASEPREFIX",
+    "VIRTUAL_ENV",
+    "CUDA_VISIBLE_DEVICES",
+    "OMP_NUM_THREADS",
+    "MKL_NUM_THREADS",
+)
+
+
+def _truncate_output(text: str, limit: int = MAX_EXECUTE_OUTPUT_CHARS) -> str:
+    if len(text) <= limit:
+        return text
+    return text[:limit] + f"\n... [output truncated at {limit} characters]"
+
+
+def _build_scratchpad_env() -> dict:
+    """Build a minimal environment for scratchpad execution without leaking secrets."""
+    env = {key: os.environ[key] for key in _SAFE_ENV_KEYS if key in os.environ}
+    env["PYTHONIOENCODING"] = "utf-8"
+    env["PYTHONDONTWRITEBYTECODE"] = "1"
+    env["PYTHONPATH"] = str(PROJECT_ROOT / "src")
+    return env
+
+
+def _load_checkpoint_safely(checkpoint_path: Path, torch_module, config_cls):
+    """Load checkpoints with weights_only=True by default, allowing only safe config types."""
+    try:
+        serialization = getattr(torch_module, "serialization", None)
+        if serialization is not None and hasattr(serialization, "safe_globals"):
+            with serialization.safe_globals([config_cls]):
+                return torch_module.load(checkpoint_path, map_location="cpu", weights_only=True)
+        return torch_module.load(checkpoint_path, map_location="cpu", weights_only=True)
+    except Exception as exc:
+        if os.environ.get("ROBBIE_ALLOW_UNSAFE_CHECKPOINT") == "1":
+            print(
+                f"WARNING: Falling back to unsafe pickle checkpoint loading for {checkpoint_path} "
+                f"(ROBBIE_ALLOW_UNSAFE_CHECKPOINT=1): {exc}",
+                file=sys.stderr,
+            )
+            return torch_module.load(checkpoint_path, map_location="cpu", weights_only=False)
+        raise ValueError(
+            f"Refused to load checkpoint {checkpoint_path} with unsafe pickle deserialization ({exc}). "
+            "Re-save it with weights_only-compatible data (dict config / safetensors), or set "
+            "ROBBIE_ALLOW_UNSAFE_CHECKPOINT=1 only for a locally trusted legacy checkpoint."
+        ) from exc
 
 
 def get_memory():
@@ -70,7 +133,7 @@ def get_engine():
 
     selected_ckpt = select_checkpoint(CHECKPOINT_DIR)
     device = get_best_device()
-    raw_data = torch.load(selected_ckpt, map_location="cpu", weights_only=False)
+    raw_data = _load_checkpoint_safely(selected_ckpt, torch, TransformerConfig)
     saved_config = raw_data.get("config")
     if isinstance(saved_config, TransformerConfig):
         config = saved_config
@@ -259,18 +322,36 @@ def handle_execute(payload: dict) -> dict:
     import subprocess
     if not isinstance(code, str):
         raise ValueError("Python code must be text")
-    environment = {**os.environ, "PYTHONIOENCODING": "utf-8",
-                   "PYTHONPATH": str(PROJECT_ROOT / "src")}
+    environment = _build_scratchpad_env()
     try:
-        result = subprocess.run(
-            [sys.executable, "-u", "-c", code], capture_output=True, text=True,
-            encoding="utf-8", errors="replace", cwd=PROJECT_ROOT, env=environment,
-            timeout=30, creationflags=subprocess.CREATE_NO_WINDOW if sys.platform == "win32" else 0,
-        )
-        return {"success": result.returncode == 0, "stdout": result.stdout,
-                "stderr": result.stderr, "error": "" if result.returncode == 0 else f"Python exited with code {result.returncode}"}
+        # Subprocess isolation with allowlisted env, isolated temp cwd, closed stdin,
+        # timeout, and output capping (not a full OS/filesystem sandbox).
+        with tempfile.TemporaryDirectory(prefix="robbie_scratchpad_", ignore_cleanup_errors=True) as scratch_dir:
+            result = subprocess.run(
+                [sys.executable, "-u", "-c", code],
+                stdin=subprocess.DEVNULL,
+                capture_output=True,
+                text=True,
+                encoding="utf-8",
+                errors="replace",
+                cwd=scratch_dir,
+                env=environment,
+                timeout=MAX_EXECUTE_TIMEOUT_SEC,
+                creationflags=subprocess.CREATE_NO_WINDOW if sys.platform == "win32" else 0,
+            )
+        return {
+            "success": result.returncode == 0,
+            "stdout": _truncate_output(result.stdout),
+            "stderr": _truncate_output(result.stderr),
+            "error": "" if result.returncode == 0 else f"Python exited with code {result.returncode}",
+        }
     except subprocess.TimeoutExpired:
-        return {"success": False, "stdout": "", "stderr": "", "error": "Python execution exceeded 30 seconds."}
+        return {
+            "success": False,
+            "stdout": "",
+            "stderr": "",
+            "error": f"Python execution exceeded {MAX_EXECUTE_TIMEOUT_SEC} seconds.",
+        }
 
 def handle_launch(payload: dict) -> dict:
     from robbie.computer.launcher import AppLauncher
@@ -304,7 +385,8 @@ def handle_diagnose(payload: dict) -> dict:
 
 def handle_files(payload: dict) -> dict:
     from robbie.computer.tools.file_ops import FileOps
-    fops = FileOps()
+    from robbie.computer.tools.policy import SafetyPolicy
+    fops = FileOps(policy=SafetyPolicy(read_only=True, allowed_roots=[PROJECT_ROOT]))
     action = payload.get("action", "list")
     path = payload.get("path", ".")
 

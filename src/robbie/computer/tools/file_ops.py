@@ -3,6 +3,7 @@
 from dataclasses import dataclass
 import os
 from pathlib import Path
+import sys
 from typing import List, Optional, Union, Dict, Any
 
 from robbie.computer.tools.policy import SafetyPolicy, SafetyViolation
@@ -141,12 +142,15 @@ class FileOps:
         try:
             matches = []
             for p in root.rglob(pattern):
-                if not self.policy.is_sensitive_path(p):
-                    matches.append({
-                        "path": str(p),
-                        "name": p.name,
-                        "is_dir": p.is_dir(),
-                    })
+                if self.policy.is_sensitive_path(p):
+                    continue
+                if not self.policy.allow_external_reads and not self.policy.is_within_allowed_roots(p):
+                    continue
+                matches.append({
+                    "path": str(p),
+                    "name": p.name,
+                    "is_dir": p.is_dir(),
+                })
             return FileToolResult(
                 success=True,
                 action="search_files",

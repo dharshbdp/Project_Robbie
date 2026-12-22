@@ -19,18 +19,20 @@ class ModelEvaluationResult:
     context_recall_rate: float = 1.0
     scenarios_tested: int = 0
     passed: bool = True
+    skipped: bool = False
     details: Dict[str, Any] = field(default_factory=dict)
 
     def to_dict(self) -> Dict[str, Any]:
         return {
-            "val_loss": round(self.val_loss, 4) if self.val_loss else None,
-            "perplexity": round(self.perplexity, 2) if self.perplexity else None,
+            "val_loss": round(self.val_loss, 4) if self.val_loss is not None else None,
+            "perplexity": round(self.perplexity, 2) if self.perplexity is not None else None,
             "distinct_1": round(self.distinct_1, 3),
             "distinct_2": round(self.distinct_2, 3),
             "tokens_per_second": round(self.tokens_per_second, 2),
             "context_recall_rate": round(self.context_recall_rate, 3),
             "scenarios_tested": self.scenarios_tested,
             "passed": self.passed,
+            "skipped": self.skipped,
             "details": self.details,
         }
 
