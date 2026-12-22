@@ -145,16 +145,23 @@ class ResearchSynthesizer:
 
     @classmethod
     def split_sentences(cls, text: str) -> List[str]:
-        """Split text into clean, bounded sentences."""
-        raw_splits = re.split(r"(?<=[.!?])\s+", text)
+        """Split text into clean, bounded sentences without splitting abbreviations."""
+        protected = re.sub(
+            r"\b(Mr|Mrs|Ms|Dr|Prof|Sr|Jr|Inc|Corp|Ltd|Co|U\.S|U\.S\.C|Jan|Feb|Mar|Apr|Aug|Sep|Sept|Oct|Nov|Dec)\.",
+            lambda m: m.group(1) + "\u0000",
+            text,
+        )
+        raw_splits = [s.replace("\u0000", ".") for s in re.split(r"(?<=[.!?])\s+", protected)]
         sentences = []
         for s in raw_splits:
             cleaned = s.strip()
             # Strip bracket citations and footnote markers like [ 1 ], [ a ], [ edit ]
             cleaned = re.sub(r"^\[\s*([a-z]|\d+|update|edit)\s*\]\s*", "", cleaned)
             cleaned = re.sub(r"\[\s*([a-z]|\d+|update|edit)\s*\]", "", cleaned)
-            # Retain informative sentences of reasonable length
+            # Retain informative declarative sentences of reasonable length
             if 30 <= len(cleaned) <= 300 and not cleaned.startswith("http"):
+                if cleaned.endswith("?"):
+                    continue
                 if cleaned.startswith(("^", "↑", "\u2191")) or re.match(r"^\d+\.\s*[\^↑]", cleaned):
                     continue
                 lower_c = cleaned.lower()
@@ -198,15 +205,34 @@ class ResearchSynthesizer:
         max_findings: int = 5,
     ) -> Dict[str, Any]:
         """Synthesize multiple sources and documents into coherent evidence and validated citations."""
+        import datetime as _dt
+        from robbie.research.search import parse_result_date
+
         query_keywords = self.tokenize_query(query)
+        is_temporal = any(
+            w in query.lower() for w in ("current", "latest", "recent", "today", "now", "ceo", "president", "update", "new")
+        )
+        today_d = _dt.datetime.now().date()
         evidence_pool: List[ScoredEvidence] = []
+
+        def _date_boost(src: SearchResult) -> float:
+            if not is_temporal:
+                return 0.0
+            d, _ = parse_result_date(src.published_date, url=src.url, snippet=src.snippet)
+            if d is None:
+                return 0.0
+            age_days = max(0, (today_d - d).days)
+            return round(3.0 / (1.0 + age_days / 6.0), 3) if age_days <= 365 else -1.0
 
         # 1. Collect evidence from SearchResult snippets
         for idx, src in enumerate(sources, 1):
             if src.snippet:
-                sentences = self.split_sentences(src.snippet) or [src.snippet]
+                sentences = self.split_sentences(src.snippet)
+                if not sentences and not src.snippet.strip().endswith("?"):
+                    sentences = [src.snippet]
+                d_boost = _date_boost(src)
                 for sent in sentences:
-                    score = self.score_sentence(sent, query_keywords) + (0.5 * src.authority_score)
+                    score = self.score_sentence(sent, query_keywords) + (0.5 * src.authority_score) + d_boost
                     evidence_pool.append(
                         ScoredEvidence(
                             sentence=sent,
@@ -222,6 +248,7 @@ class ResearchSynthesizer:
         for idx, src in enumerate(sources, 1):
             doc = doc_map.get(src.url)
             if doc and doc.text:
+                d_boost = _date_boost(src)
                 sentences = self.split_sentences(doc.text)
                 for sent in sentences:
                     score = self.score_sentence(sent, query_keywords)
@@ -232,7 +259,7 @@ class ResearchSynthesizer:
                                 source_index=idx,
                                 source_title=src.title,
                                 source_url=src.url,
-                                relevance_score=score * src.authority_score,
+                                relevance_score=(score * src.authority_score) + d_boost,
                             )
                         )
 

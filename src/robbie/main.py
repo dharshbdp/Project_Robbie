@@ -241,6 +241,25 @@ def parse_args():
         help="Execute automated multi-source web research with grounded citations (Phase 8)",
     )
     parser.add_argument(
+        "--patent",
+        type=str,
+        default=None,
+        help="Run extreme patent & novelty research on a project description",
+    )
+    parser.add_argument(
+        "--patent-path",
+        type=str,
+        default=None,
+        help="Run extreme patent & novelty research on a local project directory",
+    )
+    parser.add_argument(
+        "--patent-depth",
+        type=str,
+        default="deep",
+        choices=["standard", "deep", "extreme"],
+        help="Patent prior-art search depth (default: deep)",
+    )
+    parser.add_argument(
         "--system",
         action="store_true",
         help="Print live computer awareness and development workspace report (Phase 9)",
@@ -1100,6 +1119,29 @@ def run_research(query: str):
     console.print(Panel(report.to_markdown(), title="[bold green]Research Report[/]", border_style="cyan"))
 
 
+def run_patent_research(description: Optional[str] = None, workspace_path: Optional[str] = None, depth: str = "deep"):
+    """Run extreme patentability, prior-art, and novelty score-boosting analysis."""
+    from rich.panel import Panel
+    from robbie.patent import PatentResearchEngine
+
+    console = Console()
+    console.print("\n" + "=" * 65)
+    console.print("       PROJECT ROBBIE — EXTREME PATENT & NOVELTY ENGINE")
+    console.print("=" * 65 + "\n")
+
+    pre = PatentResearchEngine()
+    target_label = workspace_path or (description[:60] + "..." if description and len(description) > 60 else description)
+    with console.status(f"[bold cyan]Running {depth} prior-art & novelty analysis on:[/] '{target_label}'..."):
+        report = pre.evaluate_project(
+            description=description,
+            workspace_path=workspace_path,
+            depth=depth,
+            auto_boost=True,
+        )
+
+    console.print(Panel(report.to_markdown(), title="[bold green]Patentability & Novelty Report[/]", border_style="cyan"))
+
+
 def run_system_report():
     """Run comprehensive Computer Awareness snapshot (Phase 9)."""
     from rich.panel import Panel
@@ -1169,8 +1211,9 @@ def main():
         args.info, args.demo_tokenizer, args.train_tiny, args.train_transformer,
         args.train_stage1, args.train_stage2, args.chat, args.eval_conversation,
         args.compare_checkpoints, args.inspect_baseline, args.benchmark,
-        args.generate is not None, args.research is not None, args.system,
-        args.processes is not None,
+        args.generate is not None, args.research is not None,
+        args.patent is not None, args.patent_path is not None,
+        args.system, args.processes is not None,
     ])
     if not has_action:
         args.chat = True
@@ -1293,6 +1336,13 @@ def main():
 
     if args.research is not None:
         run_research(args.research)
+
+    if args.patent is not None or args.patent_path is not None:
+        run_patent_research(
+            description=args.patent,
+            workspace_path=args.patent_path,
+            depth=args.patent_depth,
+        )
 
     if args.system:
         run_system_report()

@@ -87,32 +87,41 @@ impl BridgeWorker {
         &mut self,
         command: &str,
         payload: serde_json::Value,
+        progress: Option<&tauri::ipc::Channel<serde_json::Value>>,
     ) -> Result<serde_json::Value, String> {
         self.sequence += 1;
-        let request =
-            serde_json::json!({"id": self.sequence, "command": command, "payload": payload});
+        let request = serde_json::json!({"id": self.sequence, "command": command, "payload": payload, "stream": progress.is_some()});
         writeln!(self.input, "{request}")
             .and_then(|_| self.input.flush())
             .map_err(|error| format!("Lost connection to Robbie: {error}"))?;
-        let mut response = String::new();
-        let size = self
-            .output
-            .read_line(&mut response)
-            .map_err(|error| format!("Could not read Robbie's response: {error}"))?;
-        if size == 0 {
-            return Err(
-                "Robbie's Python process stopped. Try the request again to reconnect.".into(),
-            );
+        loop {
+            let mut response = String::new();
+            let size = self
+                .output
+                .read_line(&mut response)
+                .map_err(|error| format!("Could not read Robbie's response: {error}"))?;
+            if size == 0 {
+                return Err(
+                    "Robbie's Python process stopped. Try the request again to reconnect.".into(),
+                );
+            }
+            let envelope: serde_json::Value = serde_json::from_str(&response)
+                .map_err(|error| format!("Invalid response from Robbie: {error}"))?;
+            if envelope["id"].as_u64() != Some(self.sequence) {
+                return Err("Robbie response did not match the request.".into());
+            }
+            if let Some(update) = envelope.get("progress") {
+                if let Some(channel) = progress {
+                    // Drain the worker even when the window has closed.
+                    let _ = channel.send(update.clone());
+                }
+                continue;
+            }
+            return envelope
+                .get("result")
+                .cloned()
+                .ok_or("Robbie returned no result".into());
         }
-        let envelope: serde_json::Value = serde_json::from_str(&response)
-            .map_err(|error| format!("Invalid response from Robbie: {error}"))?;
-        if envelope["id"].as_u64() != Some(self.sequence) {
-            return Err("Robbie response did not match the request.".into());
-        }
-        envelope
-            .get("result")
-            .cloned()
-            .ok_or("Robbie returned no result".into())
     }
 }
 
@@ -124,6 +133,14 @@ impl Drop for BridgeWorker {
 }
 
 pub fn invoke(command: &str, payload_json: &str) -> Result<String, String> {
+    invoke_stream(command, payload_json, None)
+}
+
+pub fn invoke_stream(
+    command: &str,
+    payload_json: &str,
+    progress: Option<tauri::ipc::Channel<serde_json::Value>>,
+) -> Result<String, String> {
     let payload =
         serde_json::from_str(payload_json).map_err(|error| format!("Invalid payload: {error}"))?;
     let mut worker = WORKER
@@ -132,10 +149,11 @@ pub fn invoke(command: &str, payload_json: &str) -> Result<String, String> {
     if worker.is_none() {
         *worker = Some(BridgeWorker::start()?);
     }
-    let response = worker
-        .as_mut()
-        .ok_or("Robbie is unavailable")?
-        .request(command, payload);
+    let response = worker.as_mut().ok_or("Robbie is unavailable")?.request(
+        command,
+        payload,
+        progress.as_ref(),
+    );
     let result = match response {
         Ok(result) => result,
         Err(error) => {
@@ -153,6 +171,21 @@ pub fn invoke(command: &str, payload_json: &str) -> Result<String, String> {
 #[cfg(test)]
 mod tests {
     use super::invoke;
+
+    #[test]
+    fn streams_status_and_drains_final_result() {
+        let (sender, receiver) = std::sync::mpsc::channel();
+        let channel = tauri::ipc::Channel::<serde_json::Value>::new(move |frame| {
+            sender.send(frame).unwrap();
+            Ok(())
+        });
+        let error = super::invoke_stream("no_such_command", "{}", Some(channel)).unwrap_err();
+        assert!(error.contains("Unknown bridge command"));
+        assert!(receiver.try_recv().is_ok());
+        assert!(invoke("no_such_command", "{}")
+            .unwrap_err()
+            .contains("Unknown bridge command"));
+    }
 
     #[test]
     fn native_bridge_reuses_python_model_and_session() {

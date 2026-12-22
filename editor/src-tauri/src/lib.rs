@@ -1,5 +1,19 @@
 mod bridge;
 
+type Progress = tauri::ipc::Channel<serde_json::Value>;
+
+async fn run_with_progress(
+    command: &'static str,
+    payload: String,
+    progress: Progress,
+) -> Result<String, String> {
+    tauri::async_runtime::spawn_blocking(move || {
+        bridge::invoke_stream(command, &payload, Some(progress))
+    })
+    .await
+    .map_err(|error| format!("Robbie connection task failed: {error}"))?
+}
+
 async fn invoke_bridge(command: &str, payload: &str) -> Result<String, String> {
     let command = command.to_owned();
     let payload = payload.to_owned();
@@ -14,9 +28,9 @@ fn greet(name: &str) -> String {
 }
 
 #[tauri::command]
-async fn ask_robbie(prompt: String) -> Result<String, String> {
+async fn ask_robbie(prompt: String, progress: Progress) -> Result<String, String> {
     let payload = serde_json::json!({ "message": prompt }).to_string();
-    invoke_bridge("chat", &payload).await
+    run_with_progress("chat", payload, progress).await
 }
 
 #[tauri::command]
@@ -59,9 +73,105 @@ async fn manage_memory(
 }
 
 #[tauri::command]
-async fn run_research(topic: String) -> Result<String, String> {
-    let payload = serde_json::json!({ "topic": topic }).to_string();
-    invoke_bridge("research", &payload).await
+async fn run_research(
+    topic: String,
+    max_sources: Option<u32>,
+    progress: Progress,
+) -> Result<String, String> {
+    let payload = serde_json::json!({ "topic": topic, "max_sources": max_sources }).to_string();
+    run_with_progress("research", payload, progress).await
+}
+
+#[tauri::command(rename_all = "snake_case")]
+#[allow(non_snake_case)]
+async fn evaluate_patent(
+    progress: Progress,
+    title: Option<String>,
+    description: Option<String>,
+    workspace_path: Option<String>,
+    workspacePath: Option<String>,
+    domain: Option<String>,
+    depth: Option<String>,
+    auto_boost: Option<bool>,
+    autoBoost: Option<bool>,
+) -> Result<String, String> {
+    let resolved_workspace = workspace_path.or(workspacePath);
+    let resolved_auto_boost = auto_boost.or(autoBoost).unwrap_or(true);
+    let payload = serde_json::json!({
+        "action": "evaluate",
+        "title": title,
+        "description": description,
+        "workspace_path": resolved_workspace,
+        "domain": domain,
+        "depth": depth.unwrap_or_else(|| "deep".to_string()),
+        "auto_boost": resolved_auto_boost
+    })
+    .to_string();
+    run_with_progress("patent", payload, progress).await
+}
+
+#[tauri::command(rename_all = "snake_case")]
+#[allow(non_snake_case)]
+async fn boost_patent(
+    progress: Progress,
+    feature_id: Option<String>,
+    revision: Option<String>,
+    dossier_id: Option<String>,
+    dossierId: Option<String>,
+) -> Result<String, String> {
+    let resolved_id = dossier_id
+        .or(dossierId)
+        .filter(|s| !s.trim().is_empty())
+        .ok_or_else(|| "Missing required argument: dossier_id".to_string())?;
+    let payload = serde_json::json!({
+        "action": "boost",
+        "feature_id": feature_id,
+        "revision": revision,
+        "dossier_id": resolved_id
+    })
+    .to_string();
+    run_with_progress("patent", payload, progress).await
+}
+
+#[tauri::command]
+async fn list_patent_dossiers() -> Result<String, String> {
+    invoke_bridge("patent", r#"{"action":"list"}"#).await
+}
+
+#[tauri::command(rename_all = "snake_case")]
+#[allow(non_snake_case)]
+async fn get_patent_dossier(
+    dossier_id: Option<String>,
+    dossierId: Option<String>,
+) -> Result<String, String> {
+    let resolved_id = dossier_id
+        .or(dossierId)
+        .filter(|s| !s.trim().is_empty())
+        .ok_or_else(|| "Missing required argument: dossier_id".to_string())?;
+    let payload = serde_json::json!({
+        "action": "get",
+        "dossier_id": resolved_id
+    })
+    .to_string();
+    invoke_bridge("patent", &payload).await
+}
+
+#[tauri::command(rename_all = "snake_case")]
+#[allow(non_snake_case)]
+async fn delete_patent_dossier(
+    dossier_id: Option<String>,
+    dossierId: Option<String>,
+) -> Result<String, String> {
+    let resolved_id = dossier_id
+        .or(dossierId)
+        .filter(|s| !s.trim().is_empty())
+        .ok_or_else(|| "Missing required argument: dossier_id".to_string())?;
+    let payload = serde_json::json!({
+        "action": "delete",
+        "dossier_id": resolved_id
+    })
+    .to_string();
+    invoke_bridge("patent", &payload).await
 }
 
 #[tauri::command]
@@ -140,6 +250,11 @@ pub fn run() {
             reset_chat,
             manage_memory,
             run_research,
+            evaluate_patent,
+            boost_patent,
+            list_patent_dossiers,
+            get_patent_dossier,
+            delete_patent_dossier,
             execute_code,
             launch_app,
             run_diagnostic,

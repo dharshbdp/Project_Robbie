@@ -82,27 +82,37 @@ def normalize_and_clean_url(url: str) -> str:
 
 
 def extract_date_from_text(text: str) -> Optional[str]:
-    """Extract publication or update date from snippet text."""
+    """Extract publication or update date from snippet text or URL paths."""
     if not text:
         return None
 
-    # ISO date: YYYY-MM-DD
-    m_iso = re.search(r"\b(20\d\d)[-/](0[1-9]|1[0-2])[-/](0[1-9]|[12]\d|3[01])\b", text)
+    # ISO date: YYYY-MM-DD or YYYY/MM/DD (also inside news URLs)
+    m_iso = re.search(r"(?:^|[^0-9])(20\d\d)[-/](0?[1-9]|1[0-2])[-/](0?[1-9]|[12]\d|3[01])(?:[^0-9]|$)", text)
     if m_iso:
-        return f"{m_iso.group(1)}-{m_iso.group(2)}-{m_iso.group(3)}"
+        return f"{m_iso.group(1)}-{int(m_iso.group(2)):02d}-{int(m_iso.group(3)):02d}"
 
-    # Month DD, YYYY
-    months = r"(?:Jan(?:uary)?|Feb(?:ruary)?|Mar(?:ch)?|Apr(?:il)?|May|Jun(?:e)?|Jul(?:y)?|Aug(?:ust)?|Sep(?:tember)?|Oct(?:ober)?|Nov(?:ember)?|Dec(?:ember)?)"
-    m_named = re.search(rf"\b({months})\s+(\d{{1,2}}),?\s+(20\d\d)\b", text, re.IGNORECASE)
+    # URL slug with named month: /2026/nov/23/
+    months_pat = r"(?:Jan(?:uary)?|Feb(?:ruary)?|Mar(?:ch)?|Apr(?:il)?|May|Jun(?:e)?|Jul(?:y)?|Aug(?:ust)?|Sep(?:tember|t)?|Oct(?:ober)?|Nov(?:ember)?|Dec(?:ember)?)"
+    m_url_named = re.search(rf"/(20\d\d)/({months_pat})/(\d{{1,2}})(?:/|$)", text, re.IGNORECASE)
+    if m_url_named:
+        return f"{int(m_url_named.group(3))} {m_url_named.group(2).capitalize()} {m_url_named.group(1)}"
+
+    # Month[.] DD, YYYY (e.g. "Nov. 23, 2026" or "November 23, 2026")
+    m_named = re.search(rf"\b({months_pat})\.?\s+(\d{{1,2}}),?\s+(20\d\d)\b", text, re.IGNORECASE)
     if m_named:
         return f"{m_named.group(1).capitalize()} {m_named.group(2)}, {m_named.group(3)}"
+
+    # DD Mon YYYY (e.g. "23 Nov 2026")
+    m_dmy = re.search(rf"\b(\d{{1,2}})\s+({months_pat})\.?\s+(20\d\d)\b", text, re.IGNORECASE)
+    if m_dmy:
+        return f"{m_dmy.group(1)} {m_dmy.group(2).capitalize()} {m_dmy.group(3)}"
 
     # Relative time indicator
     m_rel = re.search(r"\b(\d+)\s+(minute|hour|day|week|month|year)s?\s+ago\b", text, re.IGNORECASE)
     if m_rel:
         return m_rel.group(0).lower()
 
-    # Plain year: 2015-2026
+    # Plain year: 2015-2029
     m_yr = re.search(r"\b(20[12]\d)\b", text)
     if m_yr:
         return m_yr.group(1)
@@ -110,10 +120,65 @@ def extract_date_from_text(text: str) -> Optional[str]:
     return None
 
 
+_MONTH_MAP = {
+    "jan": 1, "january": 1, "feb": 2, "february": 2, "mar": 3, "march": 3,
+    "apr": 4, "april": 4, "may": 5, "jun": 6, "june": 6, "jul": 7, "july": 7,
+    "aug": 8, "august": 8, "sep": 9, "sept": 9, "september": 9,
+    "oct": 10, "october": 10, "nov": 11, "november": 11, "dec": 12, "december": 12,
+}
+
+
+def parse_result_date(date_str: Optional[str], url: str = "", snippet: str = "") -> Tuple[Optional[datetime.date], Optional[int]]:
+    """Resolve full calendar date (when available) and year from result metadata."""
+    today = datetime.datetime.now().date()
+    candidates = [c for c in (date_str, extract_date_from_text(url), extract_date_from_text(snippet)) if c]
+    fallback_year: Optional[int] = None
+
+    for raw in candidates:
+        low = raw.lower().strip()
+        m_rel = re.search(r"\b(\d+)\s+(minute|hour|day|week|month|year)s?\s+ago\b", low)
+        if m_rel:
+            n = int(m_rel.group(1))
+            unit = m_rel.group(2)
+            days = {"minute": 0, "hour": 0, "day": n, "week": n * 7, "month": n * 30, "year": n * 365}[unit]
+            d = today - datetime.timedelta(days=days)
+            return d, d.year
+
+        m_iso = re.search(r"\b(20\d\d)-(\d{2})-(\d{2})\b", raw)
+        if m_iso:
+            try:
+                d = datetime.date(int(m_iso.group(1)), int(m_iso.group(2)), int(m_iso.group(3)))
+                return d, d.year
+            except ValueError:
+                pass
+
+        m_dmy = re.search(r"\b(\d{1,2})\s+([A-Za-z]+)\.?\s+(20\d\d)\b", raw)
+        if m_dmy and m_dmy.group(2).lower() in _MONTH_MAP:
+            try:
+                d = datetime.date(int(m_dmy.group(3)), _MONTH_MAP[m_dmy.group(2).lower()], int(m_dmy.group(1)))
+                return d, d.year
+            except ValueError:
+                pass
+
+        m_mdy = re.search(r"\b([A-Za-z]+)\.?\s+(\d{1,2}),?\s+(20\d\d)\b", raw)
+        if m_mdy and m_mdy.group(1).lower() in _MONTH_MAP:
+            try:
+                d = datetime.date(int(m_mdy.group(3)), _MONTH_MAP[m_mdy.group(1).lower()], int(m_mdy.group(2)))
+                return d, d.year
+            except ValueError:
+                pass
+
+        m_yr = re.search(r"\b(20\d\d)\b", raw)
+        if m_yr and fallback_year is None:
+            fallback_year = int(m_yr.group(1))
+
+    return None, fallback_year
+
+
 def calculate_domain_authority(url: str, source: str) -> float:
     """Compute authority weight based on domain reputation and source type."""
     if source == "wikipedia":
-        return 1.4
+        return 1.45
     if source == "local":
         return 1.0
 
@@ -123,13 +188,21 @@ def calculate_domain_authority(url: str, source: str) -> float:
     except Exception:
         pass
 
-    # High-authority academic, government, documentation domains
-    if any(domain.endswith(tld) for tld in (".edu", ".gov", ".org", "arxiv.org", "github.com", "python.org", "pytorch.org")):
+    # High-authority academic, government, patent, documentation domains
+    if any(domain.endswith(tld) or tld in domain for tld in (
+        ".edu", ".gov", "arxiv.org", "github.com", "python.org", "pytorch.org",
+        "patents.google.com", "uspto.gov", "epo.org", "wipo.int", "lens.org", "openalex.org",
+    )):
         return 1.6
-    # Reputable news / encyclopedia / tech / gaming platforms
+    # Official corporate newsrooms / investor portals / wire press releases
+    if any(tok in domain for tok in ("newsroom.", "nvidianews.", "investor.", "ir.", "press.", "globenewswire", "businesswire", "prnewswire")):
+        return 1.5
+    # Reputable news / encyclopedia / tech / academic platforms
     if any(kw in domain for kw in (
-        "wikipedia", "reuters", "nature", "sciencedirect", "ieee", "acm", "huggingface", "developer.",
-        "gamespot", "ign", "polygon", "pcgamer", "dexerto", "theverge", "arstechnica", "cnet", "wired", "bloomberg"
+        "wikipedia", "reuters", "apnews", "bbc.", "theguardian", "nytimes", "wsj.com", "cnbc", "forbes", "bloomberg",
+        "nature", "sciencedirect", "ieee", "acm", "huggingface", "developer.",
+        "semanticscholar", "springer", "pubmed", "crossref", "techcrunch",
+        "gamespot", "ign", "polygon", "pcgamer", "dexerto", "theverge", "arstechnica", "cnet", "wired"
     )):
         return 1.4
     # Content farms or low-signal URL fragments
@@ -187,7 +260,7 @@ class DuckDuckGoHTMLParser(HTMLParser):
             url = normalize_and_clean_url(self._current_url or "")
 
             if title and url:
-                pub_date = extract_date_from_text(snippet) or extract_date_from_text(title)
+                pub_date = extract_date_from_text(snippet) or extract_date_from_text(title) or extract_date_from_text(url)
                 auth_score = calculate_domain_authority(url, "duckduckgo")
                 self.results.append(
                     SearchResult(
@@ -276,7 +349,7 @@ class GoogleNewsSearchEngine:
                             snippet=snippet,
                             source="googlenews",
                             published_date=pub_date,
-                            authority_score=auth_score * 1.3,
+                            authority_score=auth_score,
                         )
                     )
                     if len(results) >= max_results:
@@ -441,7 +514,7 @@ class UnifiedSearchEngine:
 
     TEMPORAL_KEYWORDS = {
         "latest", "recent", "current", "new", "today", "todays", "now", "update", "updates",
-        "release", "releases", "patch", "patches", "2025", "2026"
+        "release", "releases", "patch", "patches", "ceo", "president", "incumbent", "2025", "2026"
     }
 
     def __init__(self):
@@ -450,11 +523,21 @@ class UnifiedSearchEngine:
         self.wiki_engine = WikipediaSearchEngine()
         self.web_engine = DuckDuckGoSearchEngine()
 
-    def rank_sources(self, results: List[SearchResult], query: str) -> List[SearchResult]:
-        """Rank candidates using keyword relevance, domain authority, and recency."""
-        q_tokens = [t.lower() for t in re.findall(r"\b[A-Za-z0-9_]+\b", query) if len(t) > 2]
-        is_temporal_query = any(tk in self.TEMPORAL_KEYWORDS for tk in q_tokens)
-        current_year = datetime.datetime.now().year
+    def rank_sources(
+        self,
+        results: List[SearchResult],
+        query: str,
+        patent_mode: bool = False,
+    ) -> List[SearchResult]:
+        """Rank candidates using keyword relevance, domain authority, and exact-date recency."""
+        _q_stop = {"who", "what", "when", "where", "why", "how", "the", "and", "for", "are", "was", "were", "current"}
+        q_tokens = [t.lower() for t in re.findall(r"\b[A-Za-z0-9_]+\b", query) if len(t) > 2 and t.lower() not in _q_stop]
+        if not q_tokens:
+            q_tokens = [t.lower() for t in re.findall(r"\b[A-Za-z0-9_]+\b", query) if len(t) > 2]
+        raw_tokens = [t.lower() for t in re.findall(r"\b[A-Za-z0-9_]+\b", query) if len(t) > 2]
+        is_temporal_query = False if patent_mode else any(tk in self.TEMPORAL_KEYWORDS for tk in raw_tokens)
+        today = datetime.datetime.now().date()
+        current_year = today.year
 
         for r in results:
             title_lower = r.title.lower()
@@ -471,41 +554,69 @@ class UnifiedSearchEngine:
             elif query.lower() in snippet_lower:
                 relevance += 1.5
 
-            # 2. Recency Scoring & Outdated Detection
+            # Penalize clickbait rhetorical question headlines compared to declarative sources
+            if not patent_mode and r.title.strip().endswith("?"):
+                relevance *= 0.65
+
+            # Slight preference for direct scrapeable web/official sources over opaque RSS redirects
+            scrape_bonus = 0.85 if "news.google.com" in r.url else 1.15
+
+            # 2. Exact-date Recency Scoring & Outdated Detection
             recency_multiplier = 1.0
-            if r.source == "googlenews":
-                recency_multiplier = 2.0 if is_temporal_query else 1.1
-            elif r.published_date:
-                # Extract year
-                yr_match = re.search(r"\b(20\d\d)\b", r.published_date)
-                if yr_match:
-                    pub_year = int(yr_match.group(1))
-                    age_years = max(0, current_year - pub_year)
-                    if age_years <= 1:
-                        recency_multiplier = 1.6 if is_temporal_query else 1.2
-                    elif age_years <= 3:
-                        recency_multiplier = 1.1 if is_temporal_query else 1.05
-                    elif age_years >= 5:
-                        r.is_outdated = True
-                        recency_multiplier = 0.3 if is_temporal_query else 0.8
-                elif any(w in r.published_date.lower() for w in ("ago", "gmt", "utc")):
-                    recency_multiplier = 1.8 if is_temporal_query else 1.2
+            parsed_date, parsed_year = parse_result_date(r.published_date, url=r.url, snippet=r.snippet)
+            if not r.published_date and parsed_date is not None:
+                r.published_date = parsed_date.isoformat()
+
+            if patent_mode:
+                r.is_outdated = False
+            elif parsed_date is not None:
+                age_days = max(0, (today - parsed_date).days)
+                if age_days >= 365 * 5:
+                    r.is_outdated = True
+                    recency_multiplier = 0.3 if is_temporal_query else 0.8
+                elif is_temporal_query:
+                    if age_days <= 365:
+                        recency_multiplier = round(1.0 + 1.6 / (1.0 + age_days / 6.0), 3)
+                    else:
+                        recency_multiplier = 0.75
+                else:
+                    if age_days <= 365:
+                        recency_multiplier = 1.2
+                    elif age_days <= 365 * 3:
+                        recency_multiplier = 1.05
+            elif parsed_year is not None:
+                age_years = max(0, current_year - parsed_year)
+                if age_years >= 5:
+                    r.is_outdated = True
+                    recency_multiplier = 0.3 if is_temporal_query else 0.8
+                elif age_years <= 1:
+                    recency_multiplier = 1.35 if is_temporal_query else 1.2
+                elif age_years <= 3:
+                    recency_multiplier = 1.05
+            elif r.source == "googlenews":
+                recency_multiplier = 1.4 if is_temporal_query else 1.1
 
             # 3. Composite score
-            r.score = relevance * r.authority_score * recency_multiplier
+            r.score = relevance * r.authority_score * recency_multiplier * scrape_bonus
 
         # Sort highest score first
         results.sort(key=lambda r: r.score, reverse=True)
         return results
 
-    def search(self, query: str, max_results: int = 5, timeout: float = 6.0) -> List[SearchResult]:
+    def search(
+        self,
+        query: str,
+        max_results: int = 5,
+        timeout: float = 6.0,
+        patent_mode: bool = False,
+    ) -> List[SearchResult]:
         """Execute multi-backend search with deduplication and composite ranking."""
         cleaned_query = query.strip()
         if not cleaned_query:
             return []
 
         q_tokens = [t.lower() for t in re.findall(r"\b[A-Za-z0-9_]+\b", cleaned_query) if len(t) > 2]
-        is_temporal = any(tk in self.TEMPORAL_KEYWORDS for tk in q_tokens)
+        is_temporal = False if patent_mode else any(tk in self.TEMPORAL_KEYWORDS for tk in q_tokens)
         current_year = datetime.datetime.now().year
 
         raw_candidates: List[SearchResult] = []
@@ -519,7 +630,7 @@ class UnifiedSearchEngine:
                     r.url = norm_url
                     raw_candidates.append(r)
 
-        # 1. For temporal queries (e.g. today's gaming updates, latest releases), prioritize Google News RSS
+        # 1. For temporal queries, query Google News RSS AND still allow open-web scraping below
         if is_temporal:
             news_res = self.news_engine.search(cleaned_query, max_results=max_results + 2, timeout=timeout)
             add_candidates(news_res)
@@ -538,14 +649,15 @@ class UnifiedSearchEngine:
                     continue
             add_candidates([r])
 
-        # 4. Fallback to web engine if candidates are low
-        if len(raw_candidates) < max_results:
+        # 4. Always query open web when candidates are thin OR when temporal query has few non-wiki web pages
+        web_page_count = sum(1 for c in raw_candidates if c.source == "duckduckgo" and "news.google.com" not in c.url)
+        if len(raw_candidates) < max_results or (is_temporal and web_page_count < 2):
             web_res = self.web_engine.search(cleaned_query, max_results=max_results + 2, timeout=timeout)
             add_candidates(web_res)
 
         # 5. Rank and filter
         if raw_candidates:
-            ranked = self.rank_sources(raw_candidates, cleaned_query)
+            ranked = self.rank_sources(raw_candidates, cleaned_query, patent_mode=patent_mode)
             return ranked[:max_results]
 
         # 6. Offline fallback

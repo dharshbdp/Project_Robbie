@@ -21,6 +21,15 @@ from robbie.research.assistant import (
     ResearchReport,
     ResearchAssistant,
 )
+from robbie.research.patent_search import (
+    PriorArtDocument,
+    GooglePatentsSearchEngine,
+    PatentsViewSearchEngine,
+    OpenAlexSearchEngine,
+    ArxivSearchEngine,
+    GitHubPriorArtEngine,
+    UnifiedPatentSearchEngine,
+)
 
 __all__ = [
     "SearchResult",
@@ -36,5 +45,12 @@ __all__ = [
     "CitationValidationResult",
     "ResearchReport",
     "ResearchAssistant",
+    "PriorArtDocument",
+    "GooglePatentsSearchEngine",
+    "PatentsViewSearchEngine",
+    "OpenAlexSearchEngine",
+    "ArxivSearchEngine",
+    "GitHubPriorArtEngine",
+    "UnifiedPatentSearchEngine",
 ]
 

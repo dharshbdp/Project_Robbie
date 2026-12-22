@@ -39,6 +39,7 @@ def select_checkpoint(checkpoint_dir: Path) -> Path:
         key=lambda path: path.stat().st_mtime, reverse=True,
     )
     candidates = [
+        checkpoint_dir / "everyday_300m_chat.pt",
         checkpoint_dir / "stage2_300m_conversational_transformer.pt",
         checkpoint_dir / "chat_300m_v1" / "best_model.pt",
         checkpoint_dir / "stage2_50m_conversational_transformer.pt",
@@ -83,6 +84,7 @@ def get_engine():
     model.load_state_dict(raw_data["model_state_dict"])
     model.to(device)
     model.eval()
+    generation = raw_data.get("generation", {})
     del raw_data
 
     memory = get_memory()
@@ -90,7 +92,7 @@ def get_engine():
     context = ConversationContext(
         tokenizer=tokenizer,
         max_context_tokens=config.block_size,
-        reserved_generation_tokens=min(140, config.block_size // 2),
+        reserved_generation_tokens=min(200, config.block_size // 2),
         persistent_memory=memory,
         history_file=chat_hist_path,
         auto_load=True,
@@ -101,10 +103,10 @@ def get_engine():
         tokenizer=tokenizer,
         device=device,
         context=context,
-        max_tokens=min(140, config.block_size // 2),
-        temperature=0.5,
-        top_k=40,
-        repetition_penalty=1.2,
+        max_tokens=min(200, config.block_size // 2),
+        temperature=generation.get("temperature", 0.22),
+        top_k=25,
+        repetition_penalty=generation.get("repetition_penalty", 1.22),
     )
     parameters = sum(parameter.numel() for parameter in model.parameters())
     _model_info = {
@@ -117,10 +119,14 @@ def get_engine():
     return _cached_engine
 
 def handle_chat(payload: dict) -> dict:
+    from robbie.utils.progress import progress
+    if _cached_engine is None:
+        progress("Loading the local model")
     engine = get_engine()
     user_msg = payload.get("message", "")
     if not isinstance(user_msg, str) or not user_msg.strip():
         raise ValueError("Enter a message for Robbie.")
+    progress("Processing your message")
     reply = engine.respond(user_msg)
     slots = dict(engine.context.slots)
     return {
@@ -223,7 +229,7 @@ def handle_research(payload: dict) -> dict:
     from robbie.research import ResearchAssistant
     topic = payload.get("topic", "")
     ra = ResearchAssistant()
-    report = ra.research(topic, max_sources=3)
+    report = ra.research(topic, max_sources=max(1, min(5, int(payload.get("max_sources") or 5))))
     return {
         "topic": report.query,
         "summary": report.summary,
@@ -318,6 +324,54 @@ def handle_files(payload: dict) -> dict:
     else:
         return {"success": False, "error": f"Unknown file action: {action}"}
 
+def handle_patent(payload: dict) -> dict:
+    from robbie.patent import PatentResearchEngine
+    engine = PatentResearchEngine()
+    action = payload.get("action", "evaluate")
+
+    if action == "evaluate":
+        description = payload.get("description") or payload.get("query") or ""
+        workspace_path = payload.get("workspace_path") or payload.get("path") or None
+        title = payload.get("title") or None
+        domain_hint = payload.get("domain") or payload.get("domain_hint") or None
+        depth = payload.get("depth", "deep")
+        auto_boost = bool(payload.get("auto_boost", True))
+        verify_online = bool(payload.get("verify_online", True))
+        report = engine.evaluate_project(
+            description=description,
+            workspace_path=workspace_path,
+            title=title,
+            domain_hint=domain_hint,
+            depth=depth,
+            auto_boost=auto_boost,
+            verify_online=verify_online,
+        )
+        res = report.to_dict()
+        res["markdown"] = report.to_markdown()
+        res["html"] = report.to_html()
+        return res
+    elif action == "boost":
+        dossier_id = payload.get("dossier_id", "")
+        verify_online = bool(payload.get("verify_online", True))
+        return engine.boost_existing_dossier(
+            dossier_id=dossier_id, verify_online=verify_online,
+            feature_id=payload.get("feature_id") or "", revision=payload.get("revision") or "",
+        )
+    elif action == "list":
+        return {"dossiers": engine.store.list_dossiers(limit=int(payload.get("limit", 25)))}
+    elif action == "get":
+        dossier_id = payload.get("dossier_id", "")
+        dossier = engine.store.get_dossier(dossier_id)
+        if dossier is None:
+            raise KeyError(f"Patent dossier not found: {dossier_id}")
+        return dossier
+    elif action == "delete":
+        dossier_id = payload.get("dossier_id", "")
+        return {"deleted": engine.store.delete_dossier(dossier_id), "dossier_id": dossier_id}
+    else:
+        raise ValueError(f"Unknown patent action: {action}")
+
+
 HANDLERS = {
     "status": handle_status,
     "reset": handle_reset,
@@ -327,6 +381,7 @@ HANDLERS = {
     "system": handle_system,
     "memory": handle_memory,
     "research": handle_research,
+    "patent": handle_patent,
     "execute": handle_execute,
     "launch": handle_launch,
     "diagnose": handle_diagnose,
@@ -353,7 +408,8 @@ def dispatch(command, payload):
 
 
 def serve():
-    """One JSON request and response per line; reuse the model and session."""
+    """Opted-in requests can receive progress frames before their final result."""
+    output = sys.stdout
     for line in sys.stdin:
         request_id = None
         try:
@@ -361,7 +417,18 @@ def serve():
             if not isinstance(request, dict):
                 raise ValueError("Bridge request must be an object")
             request_id = request.get("id")
-            result = dispatch(request.get("command"), request.get("payload", {}))
+            if request.get("stream") is True:
+                from robbie.utils.progress import progress, report_to
+
+                def send(update):
+                    frame = {"id": request_id, "progress": update}
+                    print(json.dumps(frame), file=output, flush=True)
+
+                with report_to(send):
+                    progress("Preparing request")
+                    result = dispatch(request.get("command"), request.get("payload", {}))
+            else:
+                result = dispatch(request.get("command"), request.get("payload", {}))
         except Exception as error:
             result = {"error": str(error)}
         print(json.dumps({"id": request_id, "result": result}, default=str), flush=True)

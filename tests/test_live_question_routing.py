@@ -179,6 +179,50 @@ def test_web_knowledge_query_classification():
     assert chat.is_web_knowledge_query("how much ram is free") is False
 
 
+@pytest.mark.parametrize("question", [
+    "What makes a good friend?",
+    "What makes someone a good teammate?",
+    "Give me some ideas for a free afternoon",
+    "How can I get better at drawing?",
+])
+def test_open_advice_reaches_generator(question):
+    chat = engine()
+    with patch("robbie.research.ResearchAssistant") as research:
+        assert chat.respond(question) == "A model explanation."
+        chat.generate_reply.assert_called_once_with(question)
+        research.assert_not_called()
+
+
+def test_new_topic_after_greeting_omits_introduction_from_prompt():
+    chat = engine()
+    chat.context.add_user_message("Hello!")
+    chat.context.add_assistant_message("What would you like to talk about?")
+    chat.respond("what makes a good friend")
+    chat.generate_reply.assert_called_once_with("what makes a good friend", use_history=False)
+
+
+def test_description_of_mood_is_not_a_name():
+    chat = engine()
+    assert chat.respond("I am bored this afternoon.") == "A model explanation."
+    assert "user_name" not in chat.context.extract_slots("I am bored this afternoon.")
+
+
+@pytest.mark.parametrize("question", [
+    "Who was Marie Curie?",
+    "How do I find the current price of gold?",
+    "Give me some ideas for events near me",
+    "What makes a good team according to recent statistics?",
+    "Give me some ideas for movies released in 2025",
+])
+def test_lookup_signals_keep_web_route(question):
+    chat = engine()
+    with patch("robbie.research.ResearchAssistant") as research:
+        research.return_value.answer_query.return_value = "Retrieved answer."
+        assert chat.respond(question) == "Retrieved answer."
+        research.return_value.answer_query.assert_called_once_with(question)
+        chat.generate_reply.assert_not_called()
+
+
 def test_new_game_releases_routes_to_web_answer():
     chat = engine()
     with patch("robbie.research.ResearchAssistant") as mock_ra_cls:

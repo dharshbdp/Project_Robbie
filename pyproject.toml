@@ -9,6 +9,7 @@ authors = [
 ]
 dependencies = [
     "torch",
+    "pypdf>=6.21.4,<8",
     "numpy>=1.26.0",
     "pyyaml>=6.0.1",
     "rich>=13.7.0",

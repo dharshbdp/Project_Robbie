@@ -9,6 +9,7 @@ from typing import List, Dict, Any, Optional, Tuple
 
 from robbie.research.search import SearchResult, UnifiedSearchEngine
 from robbie.research.scraper import WebpageScraper, WebpageDocument
+from robbie.utils.progress import progress, tracked
 from robbie.research.synthesizer import ResearchSynthesizer, CitationValidator
 from robbie.utils.logger import logger
 
@@ -206,6 +207,8 @@ class ResearchAssistant:
             r"\bdoesn't\b": "does not",
             r"\bwhats\b": "what is",
             r"\bwhat's\b": "what is",
+            r"\bwhos\b": "who is",
+            r"\bwho's\b": "who is",
             r"\bwheres\b": "where is",
             r"\bwhere's\b": "where is",
             r"\bhows\b": "how is",
@@ -456,7 +459,7 @@ class ResearchAssistant:
             w in lower_q
             for w in ("new", "latest", "recent", "recently", "upcoming", "released", "release")
         )
-        if any(stripped_q.startswith(w) for w in ("why", "how", "where", "when", "what", "is", "can")):
+        if any(stripped_q.startswith(w) for w in ("why", "how", "where", "when", "what", "who", "is", "can")):
             sq = " ".join(content_tokens) if content_tokens else stripped_q
         elif has_temporal and curr_year not in stripped_q:
             sq = f"{stripped_q} {curr_year}"
@@ -615,17 +618,19 @@ class ResearchAssistant:
         search_query, _, _ = self.formulate_search_query(query)
 
         # 1. Search for sources with composite ranking and recency scoring
+        progress("Searching the web for sources")
         sources = self.search_engine.search(search_query, max_results=max_sources, timeout=timeout)
 
-        # 2. Scrape full content for top sources
+        # 2. Scrape full content for top scrapeable (non-RSS redirect) sources
         documents: List[WebpageDocument] = []
         if scrape_full_pages and sources:
-            for src in sources[:min(3, len(sources))]:
-                if src.url.startswith("http://") or src.url.startswith("https://"):
-                    doc = self.scraper.fetch(src.url, timeout=timeout, max_chars=4000)
-                    documents.append(doc)
+            pages = [src for src in sources if "news.google.com" not in src.url
+                     and src.url.startswith(("http://", "https://"))][:3]
+            for src in tracked(pages, lambda page: f"Fetching {page.title or page.url}"):
+                documents.append(self.scraper.fetch(src.url, timeout=timeout, max_chars=4500))
 
         # 3. Synthesize evidence, validate citations, and generate report
+        progress("Summarizing evidence and checking citations")
         synthesis = self.synthesizer.synthesize(
             query=query,
             sources=sources,
@@ -669,6 +674,7 @@ class ResearchAssistant:
         lower_q = cleaned.lower()
 
         # 2. Search across open web and reference engines
+        progress("Searching the web for sources")
         raw_sources = self.search_engine.search(search_query, max_results=max_sources + 3, timeout=timeout)
         if not raw_sources:
             return (
@@ -699,6 +705,7 @@ class ResearchAssistant:
             list_docs: List[WebpageDocument] = []
             for src in sources[:3]:
                 if src.url.startswith("http://") or src.url.startswith("https://"):
+                    progress(f"Fetching {src.title or src.url}")
                     doc = self.scraper.fetch(src.url, timeout=timeout, max_chars=8000)
                     if doc.text and not doc.error:
                         list_docs.append(doc)
@@ -732,24 +739,31 @@ class ResearchAssistant:
                             break
                 return sanitize_display_text("\n".join(lines))
 
-        # 3. Fetch top 2 scrapeable pages
-        documents: List[WebpageDocument] = []
+        # 3. Fetch up to 3 top scrapeable pages (skipping opaque Google News RSS wrappers)
+        documents: List[Tuple[SearchResult, WebpageDocument]] = []
         for src in sources:
-            if len(documents) >= 2:
+            if len(documents) >= 3:
                 break
             if "news.google.com" in src.url:
                 continue
             if src.url.startswith("http://") or src.url.startswith("https://"):
-                doc = self.scraper.fetch(src.url, timeout=timeout, max_chars=3500)
+                progress(f"Fetching {src.title or src.url}")
+                doc = self.scraper.fetch(src.url, timeout=timeout, max_chars=4000)
                 if doc.text and not doc.error:
                     lower_doc = doc.text.lower()
                     if len(doc.text) >= 200 and "sign in to your" not in lower_doc:
-                        documents.append(doc)
+                        documents.append((src, doc))
 
-        # 4. Extract high-signal bullet points
+        progress("Reviewing retrieved passages")
+        # 4. Extract high-signal declarative bullet points (dated & grounded)
+        from robbie.research.search import parse_result_date
+        today_date = datetime.now().date()
+        is_temporal_q = any(
+            w in lower_q for w in ("current", "latest", "recent", "today", "now", "ceo", "president", "new", "released", "update")
+        )
         q_tokens = set(re.findall(r"\b[A-Za-z0-9_]+\b", lower_q)) - {
             "which", "what", "are", "the", "that", "is", "for", "in", "to", "of", "and", "a", "an", "on", "with",
-            "why", "how", "can", "cant", "cannot"
+            "why", "how", "can", "cant", "cannot", "who", "whos", "current"
         }
         # Morphological expansions across related lexical variants
         expanded_tokens = set(q_tokens)
@@ -764,15 +778,36 @@ class ResearchAssistant:
                 expanded_tokens.update(["swimmer", "aquatic"])
         q_tokens = expanded_tokens
 
+        def _recency_bonus(src_obj: SearchResult, line_text: str) -> float:
+            d, yr = parse_result_date(src_obj.published_date, url=src_obj.url, snippet=line_text)
+            if d is not None:
+                age_days = max(0, (today_date - d).days)
+                if is_temporal_q:
+                    return round(3.4 / (1.0 + age_days / 5.0), 3) if age_days <= 365 else 0.0
+                elif age_days <= 365:
+                    return 0.8
+            elif yr is not None and str(yr) == curr_year and is_temporal_q:
+                return 0.4
+            return 0.0
+
+        def _format_dated_line(src_obj: SearchResult, line_text: str) -> str:
+            if is_temporal_q and src_obj.published_date and src_obj.published_date not in line_text:
+                return f"[{src_obj.published_date}] {line_text}"
+            return line_text
+
         candidates = []
 
-        # From scraped documents
-        for doc in documents:
+        # From scraped documents (higher factual density than bare RSS titles)
+        for src_idx, (src_obj, doc) in enumerate(documents):
+            rank_bonus = max(0.2, 1.8 - 0.35 * src_idx)
             for p in doc.text.split("\n"):
-                sentences = re.split(r"(?<=[.!?])\s+", p) if ("." in p or "!" in p or "?" in p) else [p]
+                sentences = self.synthesizer.split_sentences(p) if ("." in p or "!" in p or "?" in p) else [p]
                 for raw_line in sentences:
                     line = re.sub(r"\s+", " ", raw_line).strip()
-                    if len(line) < 20 or len(line) > 280:
+                    if len(line) < 25 or len(line) > 280:
+                        continue
+                    # Reject interrogative clickbait headlines when hunting factual statements
+                    if line.endswith("?"):
                         continue
                     # Skip Wikipedia footnotes and citations
                     if line.startswith(("^", "↑")) or re.match(r"^\d+\.\s*\^", line):
@@ -780,14 +815,14 @@ class ResearchAssistant:
                     if any(junk in line.lower() for junk in (
                         "archived from the original", "retrieved from", "external links",
                         "redirects to", "redirect to", "this page redirects", "may refer to",
-                        "disambiguation", "other uses"
+                        "disambiguation", "other uses", "accept cookies", "subscribe to",
                     )):
                         continue
                     # Skip pure theater location lines
                     if any(th in line.lower() for th in ("odeon luxe", "amc theatres venue")):
                         continue
                     lower_line = line.lower()
-                    if lower_line.startswith(("list of ", "the following is", "information regarding", "see also", "main article", "background color indicates", "the top highest", "the following table", "the original versions", "table lists")):
+                    if lower_line.startswith(("list of ", "the following is", "information regarding", "see also", "main article", "background color indicates", "the top highest", "the following table", "the original versions", "table lists", "comment:", "opinion:", "editorial:", "analysis:")):
                         continue
                     # Skip platform acronym tables
                     if any(abbr in lower_line for abbr in ("ps5 playstation", "lin linux", "ns2 nintendo", "win windows", "osx macos", "playstation 5 psvr")):
@@ -796,13 +831,13 @@ class ResearchAssistant:
                     # Strip bracket citations [ 1 ], [ a ], [ update ]
                     cleaned_line = re.sub(r"\[\s*([a-z]|\d+|update|edit)\s*\]", "", line)
                     cleaned_line = sanitize_display_text(re.sub(r"\s+", " ", cleaned_line).strip())
-                    if len(cleaned_line) < 20:
+                    if len(cleaned_line) < 25 or cleaned_line.endswith("?"):
                         continue
 
                     words = set(re.findall(r"\b[A-Za-z0-9_]+\b", lower_line))
                     overlap = len(words.intersection(q_tokens))
 
-                    bonus = 0.0
+                    bonus = rank_bonus + _recency_bonus(src_obj, cleaned_line) + 1.2
                     if target_year:
                         if target_year in lower_line or target_year in doc.title.lower():
                             bonus += 3.0
@@ -824,14 +859,15 @@ class ResearchAssistant:
                             bonus += 3.0
 
                     score = overlap + bonus
-                    if score > 1.2:
-                        candidates.append((score, cleaned_line))
+                    if score > 1.5 and overlap >= 1:
+                        candidates.append((score, _format_dated_line(src_obj, cleaned_line)))
 
-        # From search snippets
-        for r in sources:
-            for s in re.split(r"(?<=[.!?])\s+", r.snippet):
+        # From search snippets (prefer declarative non-question summaries)
+        for src_idx, r in enumerate(sources):
+            rank_bonus = max(0.0, 1.2 - 0.25 * src_idx)
+            for s in (self.synthesizer.split_sentences(r.snippet) or [r.snippet]):
                 s = re.sub(r"\s+", " ", s).strip()
-                if 25 <= len(s) <= 250:
+                if 25 <= len(s) <= 260 and not s.endswith("?"):
                     lower_s = s.lower()
                     if any(junk in lower_s for junk in (
                         "list of ", "the following is", "information regarding", "see also",
@@ -843,9 +879,13 @@ class ResearchAssistant:
                         continue
                     clean_s = re.sub(r"\[\s*([a-z]|\d+|update|edit)\s*\]", "", s)
                     clean_s = sanitize_display_text(re.sub(r"\s+", " ", clean_s).strip())
+                    if len(clean_s) < 25 or clean_s.endswith("?"):
+                        continue
                     words = set(re.findall(r"\b[A-Za-z0-9_]+\b", lower_s))
                     overlap = len(words.intersection(q_tokens))
-                    bonus = 0.0
+                    bonus = rank_bonus + _recency_bonus(r, clean_s)
+                    if "news.google.com" in r.url:
+                        bonus -= 0.8
                     if target_year and target_year in lower_s:
                         bonus += 2.0
                     if category == "award" and any(w in lower_s for w in ("winner", "awarded", "wins", "game of the year", "goty")):
@@ -858,8 +898,8 @@ class ResearchAssistant:
                         if any(k in lower_s for k in ("because", "due to", "adapted to", "evolved", "cannot", "unable to", "lost the ability", "instead of", "flightless")):
                             bonus += 3.0
                     score = overlap + bonus
-                    if score > 1.2:
-                        candidates.append((score, clean_s))
+                    if score > 1.2 and overlap >= 1:
+                        candidates.append((score, _format_dated_line(r, clean_s)))
 
         # Sort and deduplicate
         candidates.sort(key=lambda x: x[0], reverse=True)

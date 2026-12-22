@@ -13,16 +13,19 @@ from robbie.core.conversation.personality import RobbiePersonality
 class ChatEngine:
     """Orchestrates multi-turn conversation with sliding window context and Robbie transformer."""
 
+    GREETINGS = {"hello", "hi", "hey", "hello robbie", "hey robbie", "hi robbie",
+                 "good morning", "good afternoon", "good evening"}
+
     def __init__(
         self,
         model: Any,
         tokenizer: Any,
         device: torch.device,
         context: Optional[ConversationContext] = None,
-        max_tokens: int = 60,
-        temperature: float = 0.5,
+        max_tokens: int = 120,
+        temperature: float = 0.22,
         top_k: int = 25,
-        repetition_penalty: float = 1.25,
+        repetition_penalty: float = 1.22,
     ):
         self.model = model
         self.tokenizer = tokenizer
@@ -32,7 +35,8 @@ class ChatEngine:
         self.top_k = top_k
         self.repetition_penalty = repetition_penalty
 
-        block_size = getattr(getattr(model, "config", None), "block_size", 128)
+        raw_bs = getattr(getattr(model, "config", None), "block_size", 128)
+        block_size = raw_bs if isinstance(raw_bs, int) else 128
         self.context = context or ConversationContext(
             tokenizer=tokenizer,
             max_context_tokens=block_size,
@@ -120,6 +124,20 @@ class ChatEngine:
             report = ra.research(query_str, max_sources=4)
             return report.to_markdown()
 
+        if c in ("/patent", "/novelty"):
+            if len(parts) < 2:
+                return "Usage: /patent <project description or local folder path>"
+            target = " ".join(parts[1:]).strip()
+            from pathlib import Path
+            from robbie.patent import PatentResearchEngine
+            pre = PatentResearchEngine()
+            cand_path = Path(target).expanduser()
+            if cand_path.is_dir():
+                report = pre.evaluate_project(workspace_path=cand_path, depth="deep", auto_boost=True)
+            else:
+                report = pre.evaluate_project(description=target, depth="deep", auto_boost=True)
+            return report.to_markdown()
+
         if c == "/search":
             if len(parts) < 2:
                 return "Usage: /search <query>"
@@ -168,6 +186,7 @@ class ChatEngine:
                 "  /processes [N]      — List top N processes by memory consumption\n"
                 "  /time               — Current local date and time\n"
                 "  /research <topic>   — Conduct multi-source web research with citations\n"
+                "  /patent <project>   — Extreme patent & novelty research with score boosting\n"
                 "  /search <query>     — Quick web search across sources\n"
                 "  exit/quit           — End chat session"
             )
@@ -219,6 +238,22 @@ class ChatEngine:
                 return reply
             elif re.search(negative_pattern, lower_clean):
                 self.pending_search_query = None
+                remainder_match = re.match(
+                    r"^(?:no(?:\s+thank\s+you|\s+thanks)?|nope|nah|cancel|never\s*mind|don't(?:\s+look\s+it\s+up)?|stop|n)"
+                    r"(?:[,\.;:\s-]+(?:please|just|instead|actually))*\s*(.+)$",
+                    cleaned,
+                    re.IGNORECASE,
+                )
+                if remainder_match:
+                    remainder = remainder_match.group(1).strip()
+                    rem_low = remainder.lower().strip("?.! ")
+                    trivial_declines = {
+                        "", "thanks", "thank you", "please", "ok", "okay", "fine",
+                        "it's fine", "its fine", "nevermind", "never mind",
+                        "leave it", "forget it", "nothing", "all good",
+                    }
+                    if rem_low not in trivial_declines and len(rem_low) >= 2:
+                        return self.respond(remainder)
                 self.context.add_user_message(cleaned)
                 reply = "Understood! What else would you like to discuss or work on?"
                 self.context.add_assistant_message(reply)
@@ -266,15 +301,43 @@ class ChatEngine:
             self.context.add_assistant_message(slot_answer)
             return slot_answer
 
+        # Direct conversational pings / attention checks (avoid triggering search offers on "robbie")
+        ping_clean = lower_cleaned.rstrip("?!. ")
+        if ping_clean in ("robbie", "hey there", "yo", "sup", "you there", "are you there", "ping"):
+            name_suffix = f", {user_name}" if user_name else ""
+            ping_reply = (
+                f"Yes{name_suffix}! I'm Robbie — ready to evaluate inventions for patentability & novelty (`/patent <idea>`), "
+                "research live topics online (`/research <topic>`), or answer local system and Python questions. What should we look at?"
+            )
+            return self.remember_reply(cleaned, ping_reply)
+
         # If user gives a warm direct greeting, personalize if name is known or offer warm welcome
-        if lower_cleaned in ("hello", "hi", "hey", "hello robbie", "hey robbie", "hi robbie", "good morning", "good afternoon", "good evening"):
+        if ping_clean in self.GREETINGS:
             if user_name:
                 greeting_reply = RobbiePersonality.get_personalized_greeting(user_name)
             else:
-                greeting_reply = "Hi there! I am Robbie, your personal artificial intelligence assistant. What would you like to work on today?"
+                return self.generate_reply(cleaned, use_history=False)
             self.context.add_user_message(cleaned)
             self.context.add_assistant_message(greeting_reply)
             return greeting_reply
+
+        # Direct capability inquiries ("what can you do", "tell me what you can do", etc.)
+        norm_cap = re.sub(r"\s+", " ", lower_cleaned.rstrip("?!. ")).strip()
+        if (
+            re.fullmatch(
+                r"(?:(?:please\s+|just\s+|now\s+)?(?:tell\s+me\s+|explain\s+|list\s+|show\s+me\s+)?)?"
+                r"(?:what\s+(?:can\s+you|you\s+can|does\s+robbie|can\s+robbie|do\s+you)\s+do|"
+                r"what\s+are\s+your\s+(?:capabilities|features|skills)|"
+                r"how\s+can\s+you\s+help(?:\s+me)?|what\s+are\s+you\s+built\s+for)",
+                norm_cap,
+            )
+        ):
+            cap_reply = (
+                "We can chat, work through an idea, or look at code together. "
+                "I can also use Web Research (/research), explore inventions (/patent), "
+                "and check your computer (/system)."
+            )
+            return self.remember_reply(cleaned, cap_reply)
 
         # Check for natural language research capability questions
         research_capability_triggers = (
@@ -350,12 +413,30 @@ class ChatEngine:
             and not re.search(r"\b(my|mine|you|currently|right now|this (?:computer|pc))\b",
                               norm_expanded)
         )
+        # Conceptual patent/legal/novelty questions go to Robbie's trained patent model (isolated from unrelated chat history),
+        # while project-specific evaluations still route to PatentResearchEngine below.
+        is_project_eval_command = bool(re.match(
+            r"^(?:please\s+|can\s+you\s+)?(?:(?:evaluate|check|assess|analyze|score)\s+(?:the\s+)?(?:patentability|novelty(?:\s+score)?|prior\s+art)\s+(?:of|for)|"
+            r"(?:run|do|conduct)\s+(?:a\s+)?(?:extreme\s+)?(?:patent|prior\s+art|novelty)\s+(?:research|search|evaluation|analysis)\s+(?:on|for|of))\s+",
+            norm_expanded,
+        ))
+        patent_concept_question = (
+            not is_project_eval_command
+            and bool(re.search(
+                r"\b(who are you|what do you specialize in|patentability|novelty score|boost a low|section 101|section 102|"
+                r"section 103|section 112|35 u\.?s\.?c\.?|freedom to operate|fto|all-elements rule|teaching away|"
+                r"secondary considerations|defensive publication|provisional patent|claim chart|independent claim|"
+                r"dependent claim|cpc codes?|cpc sections?|prior art|trade secret)\b",
+                norm_expanded,
+            ))
+            and re.search(r"^(?:who|what|which|when|why|how|can|explain|define|compare|difference|my|i posted|draft)\b", norm_expanded)
+        )
         explicit_explanation = re.search(
             r"\b(?:explain|define|definition|difference|different|what does .+ mean)\b",
             norm_expanded,
         )
         is_joke = has_topic("joke", "jokes")
-        if (single_concept or explicit_explanation or is_joke or
+        if (single_concept or explicit_explanation or is_joke or patent_concept_question or
                 (concept_question and not has_topic("running", "currently", "right now")) or
                 general_hardware_question):
             # Definitions remain definitions even when the user says "my".
@@ -400,6 +481,26 @@ class ChatEngine:
                     lines.append(f"  {i}. {proc.name} (PID {proc.pid}): {proc.memory_mb:.1f} MB RAM")
                 reply = "\n".join(lines)
             return self.remember_reply(cleaned, reply)
+
+        # Patentability, prior-art & novelty evaluation triggers
+        patent_patterns = [
+            r"^(?:please\s+|can\s+you\s+)?(?:evaluate|check|assess|analyze|score)\s+(?:the\s+)?(?:patentability|novelty(?:\s+score)?|prior\s+art)\s+(?:of|for)\s+(.+)$",
+            r"^(?:please\s+|can\s+you\s+)?(?:run|do|conduct)\s+(?:a\s+)?(?:extreme\s+)?(?:patent|prior\s+art|novelty)\s+(?:research|search|evaluation|analysis)\s+(?:on|for|of)\s+(.+)$",
+        ]
+        for pat in patent_patterns:
+            m_pat = re.match(pat, norm_expanded, re.IGNORECASE)
+            if m_pat:
+                subject = m_pat.group(1).strip()
+                if subject:
+                    from pathlib import Path
+                    from robbie.patent import PatentResearchEngine
+                    pre = PatentResearchEngine()
+                    cand_dir = Path(subject).expanduser()
+                    if cand_dir.is_dir():
+                        report = pre.evaluate_project(workspace_path=cand_dir, depth="deep", auto_boost=True)
+                    else:
+                        report = pre.evaluate_project(description=subject, depth="deep", auto_boost=True)
+                    return self.remember_reply(cleaned, report.to_markdown())
 
         # Flexible natural language research triggers (Phase 8)
         research_patterns = [
@@ -484,11 +585,11 @@ class ChatEngine:
         # Priorities query
         if "priority" in norm_expanded or "priorities" in norm_expanded or "primary focus" in norm_expanded:
             reply = (
-                "My priorities are strictly ordered:\n"
-                "1. **Computer Awareness & System Diagnostics** (my first and most important choice)\n"
-                "2. **Autonomous Web Research** (my second choice)\n"
-                "3. **Conversational Companion** (my third choice)\n"
-                "4. **Programming & Code** (optional auxiliary tool)"
+                "My focus and capabilities are organized cleanly:\n"
+                "1. **Patentability, Prior-Art Research & Novelty Score Boosting** (`/patent`, **Patent Lab**, and trained **Robbie-300M** QA)\n"
+                "2. **Autonomous Web Research** (`/research`, live news/Wikipedia/web with dated citations)\n"
+                "3. **Computer Awareness & System Diagnostics** (`/system`, `/processes`, GPU/CPU/RAM inspection)\n"
+                "4. **Programming & Code Companion** (Workspace sandbox & Python Q&A)"
             )
             self.context.add_user_message(cleaned)
             self.context.add_assistant_message(reply)
@@ -629,17 +730,25 @@ class ChatEngine:
             from robbie.research import ResearchAssistant
             ra = ResearchAssistant()
             reply = ra.answer_query(cleaned)
-            wants_sources = any(w in norm_expanded for w in ("source", "sources", "citation", "citations", "link", "links"))
-            if not wants_sources and "\n**Sources:**" in reply:
-                reply = reply.split("\n**Sources:**")[0].strip()
             return self.remember_reply(cleaned, reply)
 
+        # After a greeting, a self-contained question starts a new topic. Keep
+        # the transcript, but omit the introduction from this generation prompt.
+        if len(self.context.messages) >= 2:
+            previous = self.context.messages[-2]
+            if (previous.role == Role.USER and previous.content.lower().strip(" ?!.") in self.GREETINGS
+                    and re.match(r"^(what|how|why|which|who)\b", norm_expanded)
+                    and not re.search(r"\b(that|it|this|those|you|earlier|again)\b", norm_expanded)):
+                return self.generate_reply(cleaned, use_history=False)
         return self.generate_reply(cleaned)
 
     @staticmethod
     def is_web_knowledge_query(query: str) -> bool:
         """Detect whether a query asks for external, real-time, or internet knowledge."""
         q = query.lower()
+        q = re.sub(r"\bwho'?s\b", "who is", q)
+        q = re.sub(r"\bwhat'?s\b", "what is", q)
+        q = re.sub(r"\bhow'?s\b", "how is", q)
 
         # 1. Awards, winners, championships (e.g. 'which game won goty 2019?', 'oscar winner')
         if re.search(r"\b(won|winner|winners|award|awards|goty|game of the year|oscar|oscars|emmy|grammy|championship|super bowl|world cup|tournament|champion|mvp)\b", q):
@@ -710,12 +819,26 @@ class ChatEngine:
         # 10. Open-domain science, natural history, world facts, and informational inquiries
         # E.g. 'why cant penguins fly', 'what is quantum computing', 'who was Marie Curie', 'can dogs eat chocolate'
         is_local_concept = bool(re.search(
-            r"\b(python|code|programming|git|ram|vram|cpu|gpu|cuda|memory|disk|storage|battery|process|processes|api|os|operating system|time complexity)\b", q
+            r"\b(python|code|programming|git|ram|vram|cpu|gpu|cuda|memory|disk|storage|battery|process|processes|api|os|operating system|time complexity|"
+            r"patent|patents|patentability|novelty|prior art|cpc|freedom to operate|fto|provisional|claim chart|section 101|section 102|section 103|section 112)\b", q
         ))
         is_local_telemetry = bool(re.search(
             r"\b(my|mine|your|you|computer|pc|laptop|time|date|running|currently|right now|open window|tasklist)\b", q
         ))
         if not (is_local_concept or is_local_telemetry):
+            # Asking for qualities, practice advice, or ideas doesn't require a
+            # lookup by itself. Keep concrete lookup signals ahead of this rule.
+            if re.match(
+                r"^(?:please\s+)?(?:what makes (?:someone |something )?(?:a |an )?"
+                r"(?:good|great|effective|successful)\b|"
+                r"how (?:can|do) i (?:get better at|start learning|get started with)\b|"
+                r"(?:give me|list|suggest) (?:some |a few |\d+ )?ideas (?:for|on)\b)", q
+            ):
+                return bool(re.search(
+                    r"\b(?:latest|current|recent|upcoming|today|tonight|this (?:week|weekend|month|year)|"
+                    r"near me|open now|sources?|citations?|statistics|(?:19|20)\d{2})\b", q
+                ))
+
             # List / enumeration requests (e.g. 'name 10 nolan movies', 'list some horror movies', 'give me 5 adventure games')
             if re.search(
                 r"^(?:please\s+)?(?:can\s+you\s+)?(?:name|list|give(?:\s+me)?|show(?:\s+me)?|tell\s+me)\s+(?:the\s+)?(?:\d+\s+|some\s+|top\s+|best\s+)?([a-z0-9_\s'-]+)$", q
@@ -793,15 +916,29 @@ class ChatEngine:
         # Clean trailing incomplete boundary tokens or tags
         response_text = response_text.rstrip("<\n ").strip()
 
+        # If generation hit max_tokens mid-clause after already producing >=1 complete sentence,
+        # trim cleanly back to the last full sentence boundary instead of failing the dangling-word guard.
+        if len(gen_ids) >= self.max_tokens and response_text and response_text[-1] not in ".!?":
+            last_punct = max(response_text.rfind("."), response_text.rfind("!"), response_text.rfind("?"))
+            if last_punct >= 30:
+                response_text = response_text[: last_punct + 1].strip()
+
         # Hallucination & Gibberish Guard (Phase 8.5)
         # If the local model degenerates into repetitive loops, nonsensical babble,
         # or fails quality checks on an unknown query, intercept before display!
         if self.is_hallucination_or_gibberish(response_text):
-            self.pending_search_query = cleaned
-            response_text = (
-                "I don't know the answer to that from memory. "
-                "Should I look it up on the internet, Dharsh?"
-            )
+            looks_like_query = ("?" in cleaned) or (len(re.findall(r"[A-Za-z0-9]+", cleaned)) >= 2)
+            if looks_like_query:
+                self.pending_search_query = cleaned
+                response_text = (
+                    "I don't know the answer to that from memory. "
+                    "Should I look it up on the internet, Dharsh?"
+                )
+            else:
+                response_text = (
+                    "I'm here! Ask me to evaluate an invention (`/patent <idea>`), "
+                    "research a topic online (`/research <topic>`), or check your computer (`/system`)."
+                )
         elif not response_text:
             response_text = "I am listening! How can I assist you with your project?"
 

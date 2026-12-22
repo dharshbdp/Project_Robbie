@@ -149,3 +149,38 @@ def test_bridge_chat_history_persistence_and_deletion(bridge, tmp_path):
     assert not history_file.exists()
     assert ctx2.turn_count == 0
 
+
+
+def test_patent_progress_is_scoped_to_streaming_request(bridge, monkeypatch, capsys, tmp_path):
+    from robbie.patent import store
+    from robbie.research.patent_search import UnifiedPatentSearchEngine, PriorArtDocument
+
+    text = "Optical feedback regulates hydraulic valve pressure"
+    (tmp_path / "test.md").write_text(text, encoding="utf-8")
+    monkeypatch.setattr(store, "DEFAULT_PATENT_DB", tmp_path / "isolated.db")
+    monkeypatch.setattr(UnifiedPatentSearchEngine, "search_multi_pass", lambda self, **kwargs: (
+        [PriorArtDocument(key, "patent", "Valve", "", "", claims=[text + key]) for key in ("A", "B")], {}
+    ))
+    request = {"id": 10, "stream": True, "command": "patent",
+               "payload": {"action": "evaluate", "workspace_path": str(tmp_path / "test.md"), "auto_boost": False}}
+    legacy = {"id": 11, "command": "patent", "payload": {"action": "list"}}
+    monkeypatch.setattr(sys, "stdin", io.StringIO(json.dumps(request) + "\n" + json.dumps(legacy) + "\n"))
+    bridge.serve()
+    frames = [json.loads(line) for line in capsys.readouterr().out.splitlines()]
+    assert frames[-1]["id"] == 11 and "result" in frames[-1]
+    assert frames[-2]["id"] == 10 and "score" in frames[-2]["result"]
+    assert all(frame["id"] == 10 for frame in frames[:-1])
+    events = [frame["progress"] for frame in frames[:-2]]
+    assert any("Reading test.md" in e["message"] for e in events)
+    assert [(e["completed"], e["total"]) for e in events if e["message"].startswith("Comparing")] == [(0, 2), (1, 2)]
+    assert events[-1]["message"] == "Saving the patent report"
+
+
+def test_failed_batch_does_not_emit_completion():
+    from robbie.utils.progress import report_to, tracked
+    events = []
+    with report_to(events.append), pytest.raises(ValueError):
+        for item in tracked(["first", "second"], str):
+            if item == "second":
+                raise ValueError("stopped")
+    assert [event["completed"] for event in events] == [0, 1]

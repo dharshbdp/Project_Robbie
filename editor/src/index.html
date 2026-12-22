@@ -42,6 +42,14 @@
             <span class="nav-item-label">Research</span>
           </button>
 
+          <button class="nav-item" data-view="patent" title="Extreme Patentability & Novelty Research Lab">
+            <span class="nav-item-icon">
+              <svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><path d="M12 2l3 7h7l-5.5 4.2 2.1 6.8L12 16l-6.6 4 2.1-6.8L2 9h7z"/></svg>
+            </span>
+            <span class="nav-item-label">Patent Lab</span>
+            <span class="nav-item-badge">NEW</span>
+          </button>
+
           <button class="nav-item" data-view="computer" title="Computer Awareness & System Diagnostics">
             <span class="nav-item-icon">
               <svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><rect x="4" y="4" width="16" height="16" rx="2"/><rect x="9" y="9" width="6" height="6"/><line x1="9" y1="1" x2="9" y2="4"/><line x1="15" y1="1" x2="15" y2="4"/><line x1="9" y1="20" x2="9" y2="23"/><line x1="15" y1="20" x2="15" y2="23"/><line x1="20" y1="9" x2="23" y2="9"/><line x1="20" y1="14" x2="23" y2="14"/><line x1="1" y1="9" x2="4" y2="9"/><line x1="1" y1="14" x2="4" y2="14"/></svg>
@@ -308,9 +316,10 @@
                 </div>
 
                 <!-- Research Progress Pipeline Banner (Visible while researching) -->
-                <div class="research-progress-bar" id="research-progress-bar" style="display: none;">
-                  <div class="progress-spinner"></div>
-                  <div class="progress-text" id="research-progress-text">1. Querying search index...</div>
+                <div class="research-progress-bar" id="research-progress-bar" role="status" aria-live="polite" style="display: none;">
+                  <progress id="research-progress-meter" aria-label="Waiting for Robbie"></progress>
+                  <span class="progress-text" id="research-progress-text"></span>
+                  <span class="progress-count" id="research-progress-count"></span>
                 </div>
 
                 <!-- 2-Column Split: Document Reading Area & Collapsible Sources Sidebar -->
@@ -328,6 +337,141 @@
                     </div>
                     <div class="sources-list" id="report-sources-list"></div>
                   </aside>
+                </div>
+              </div>
+            </div>
+          </section>
+
+          <!-- ============================================================== -->
+          <!-- 4B. Patent Lab Workspace (Extreme Novelty & Patentability)     -->
+          <!-- ============================================================== -->
+          <section class="view-pane" id="view-patent">
+            <div class="patent-full-workspace">
+              <div class="patent-landing-view" id="patent-landing-view">
+                <div class="research-hero-banner">
+                  <div class="research-hero-icon">
+                    <svg width="24" height="24" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><path d="M12 2l3 7h7l-5.5 4.2 2.1 6.8L12 16l-6.6 4 2.1-6.8L2 9h7z"/></svg>
+                  </div>
+                  <h2 class="research-hero-title">Patentability &amp; Novelty Lab</h2>
+                  <p class="research-hero-sub">Cross-domain prior-art search across global patents, OpenAlex, arXiv, and GitHub with claim-chart scoring &amp; feature comparisons.</p>
+                </div>
+
+                <div class="patent-intake-card">
+                  <div class="patent-form-row">
+                    <input type="text" id="patent-title-input" class="input-text-sm" placeholder="Invention / Project Title (optional)" />
+                    <select id="patent-domain-select" class="research-select" title="Domain scope">
+                      <option value="">All Domains (Everything)</option>
+                      <option value="Software AI Computing">Software, AI &amp; Computing (G06)</option>
+                      <option value="Electronics Hardware Power">Electronics, Power &amp; IoT (H01/H04)</option>
+                      <option value="Mechanical Robotics Thermal">Mechanical, Robotics &amp; Thermal (B25/F16)</option>
+                      <option value="Chemistry Materials Biotech">Chemistry, Materials &amp; Biotech (C07/C08)</option>
+                      <option value="Medical Healthcare Agriculture">Medical Devices &amp; Agri (A61/A01)</option>
+                    </select>
+                    <select id="patent-depth-select" class="research-select" title="Research Depth">
+                      <option value="standard">Standard Search</option>
+                      <option value="deep" selected>Deep Multi-Pass</option>
+                      <option value="extreme">Extreme (+ Citation Snowball)</option>
+                    </select>
+                  </div>
+
+                  <div class="patent-form-row">
+                    <input type="text" id="patent-workspace-input" class="input-text-sm" placeholder="File or folder path (PDF, DOCX, PPTX, TXT, MD). Separate files with |" />
+                    <button class="btn-secondary-sm" id="btn-patent-scan-current" title="Populate with current project root">Use Current Workspace (.)</button>
+                  </div>
+
+                  <textarea id="patent-desc-input" class="patent-textarea" rows="4" placeholder="Describe the technical mechanism, components, constraints, and measurable engineering advantage of your project..."></textarea>
+
+                  <div class="patent-actions-row">
+                    <span class="patent-hint-text">Robbie uses technical terms from your files for online searches. Only retrieved claims and body passages count toward the score.</span>
+                    <button class="btn-primary" id="btn-start-patent-eval">Run Extreme Patent Research</button>
+                  </div>
+                </div>
+
+                <div class="research-shelf-section">
+                  <div class="shelf-header">
+                    <h3>Saved Patent Dossiers</h3>
+                    <span class="badge badge-neutral" id="patent-dossiers-count">0 Dossiers</span>
+                  </div>
+                  <div class="research-history-grid" id="patent-dossiers-grid">
+                    <div class="empty-shelf-message">No patent evaluations saved yet. Describe an invention or scan a workspace above.</div>
+                  </div>
+                </div>
+              </div>
+
+              <div class="patent-report-view" id="patent-report-view" style="display: none;">
+                <div class="report-toolbar">
+                  <div class="report-toolbar-left">
+                    <button class="btn-secondary-sm" id="btn-patent-back">← New Evaluation</button>
+                    <span class="report-title-label" id="patent-view-title">Project Title</span>
+                    <span class="badge badge-neutral" id="patent-view-cpcs">CPC: —</span>
+                  </div>
+                  <div class="report-toolbar-right">
+                    <button class="btn-primary-sm" id="btn-patent-boost">Refresh &amp; Compare</button>
+                    <button class="btn-secondary-sm" id="btn-patent-copy-md">Copy Report</button>
+                  </div>
+                </div>
+
+                <div class="research-progress-bar" id="patent-progress-bar" role="status" aria-live="polite" style="display: none;">
+                  <progress id="patent-progress-meter" aria-label="Waiting for Robbie"></progress>
+                  <span class="progress-text" id="patent-progress-text"></span>
+                  <span class="progress-count" id="patent-progress-count"></span>
+                </div>
+
+                <div class="patent-results-scroll" id="patent-results-scroll">
+                  <div class="patent-section-card">
+                    <label for="patent-feature">Feature to revise</label>
+                    <select id="patent-feature" style="width:100%"></select>
+                    <textarea id="patent-revision" rows="3" maxlength="280" style="width:100%;margin:8px 0" placeholder="Optional. Describe the replacement feature, including the mechanism that changed."></textarea>
+                    <p>Refresh &amp; Compare searches both designs. Higher scores mean less text overlap. Suggestions alone earn no points.</p>
+                    <p id="patent-comparison"></p>
+                  </div>
+                  <div class="patent-score-grid">
+                    <div class="patent-score-hero-card">
+                      <div class="patent-score-label">Original text distance</div>
+                      <div class="patent-score-big" id="patent-score-main">—</div>
+                      <div class="patent-score-band" id="patent-score-band">—</div>
+                    </div>
+                    <div class="patent-score-hero-card patent-boost-hero">
+                      <div class="patent-score-label">Revised text distance</div>
+                      <div class="patent-score-big" id="patent-score-boosted">—</div>
+                      <div class="patent-score-band" id="patent-score-delta">Enter a revision to compare</div>
+                    </div>
+                    <div class="patent-pillars-card" id="patent-pillars-card"></div>
+                  </div>
+
+                  <div class="patent-section-card">
+                    <h4>Element-by-Element Claim Chart</h4>
+                    <div class="patent-table-wrap">
+                      <table class="patent-chart-table">
+                        <thead>
+                          <tr>
+                            <th>ID</th>
+                            <th>Project Technical Element</th>
+                            <th>Status</th>
+                            <th>Closest Prior Art</th>
+                          </tr>
+                        </thead>
+                        <tbody id="patent-chart-tbody"></tbody>
+                      </table>
+                    </div>
+                  </div>
+
+                  <div class="patent-section-card">
+                    <h4>Design ideas for review</h4>
+                    <div id="patent-boosters-list" class="patent-boosters-list"></div>
+                  </div>
+
+                  <div class="patent-section-card">
+                    <h4>Original features</h4>
+                    <ul id="patent-claims-list" class="patent-claims-list"></ul>
+                  </div>
+
+                  <div class="patent-section-card">
+                    <h4>Top Consulted Prior Art (Patents, Papers &amp; Code)</h4>
+                    <div id="patent-priorart-list" class="patent-priorart-list"></div>
+                  </div>
+
+                  <p class="patent-disclaimer-note" id="patent-disclaimer-text"></p>
                 </div>
               </div>
             </div>

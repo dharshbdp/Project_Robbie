@@ -8,11 +8,23 @@
 // Check for Tauri IPC bridge
 const isTauri = typeof window !== 'undefined' && window.__TAURI__?.core?.invoke !== undefined;
 const isPreview = !isTauri && new URLSearchParams(window.location.search).get('preview') === '1';
-async function invoke(command, args = {}) {
+async function invoke(command, args = {}, onProgress) {
   if (!isTauri && !isPreview) {
     throw new Error('Open Robbie Studio with launch_editor.bat to connect to the local model.');
   }
-  const raw = isTauri ? await window.__TAURI__.core.invoke(command, args) : await mockInvoke(command, args);
+  let channel;
+  const Channel = window.__TAURI__?.core?.Channel;
+  if (Channel && ['evaluate_patent', 'boost_patent', 'run_research', 'ask_robbie'].includes(command)) {
+    channel = new Channel();
+    channel.onmessage = onProgress || (() => {});
+    args = { ...args, progress: channel };
+  }
+  let raw;
+  try {
+    raw = isTauri ? await window.__TAURI__.core.invoke(command, args) : await mockInvoke(command, args);
+  } finally {
+    if (channel) channel.onmessage = () => {};
+  }
   if (command !== 'read_project_file') {
     let result;
     try { result = typeof raw === 'string' ? JSON.parse(raw) : raw; } catch { /* Plain text result. */ }
@@ -78,6 +90,8 @@ const state = {
   isGenerating: false,
   researchReports: [],
   activeReport: null,
+  patentDossiers: [],
+  activePatentReport: null,
   telemetry: null,
   computerSubtab: 'overview',
   diagnosticReport: null,
@@ -333,6 +347,56 @@ async function mockInvoke(cmd, args = {}) {
     });
   }
 
+  if (cmd === 'list_patent_dossiers') {
+    return JSON.stringify({ dossiers: [] });
+  }
+
+  if (cmd === 'evaluate_patent' || cmd === 'boost_patent') {
+    const title = args.title || 'Preview Invention';
+    return JSON.stringify({
+      dossier_id: 'pat_preview_1',
+      profile: {
+        title,
+        domain_tags: ['Computing, AI, Software & Physics'],
+        cpc_codes: ['G06F', 'G06N'],
+      },
+      score: {
+        overall_score: 64.5,
+        anticipation_safety: 68.0,
+        non_obviousness: 61.0,
+        technical_specificity: 74.0,
+        whitespace_score: 56.0,
+        evidence_status: 'preview', patentability_band: 'Example only',
+        killer_reference_id: 'US0000000B2',
+        killer_reference_coverage: 0.32,
+        combined_top3_coverage: 0.44,
+      },
+      boosted_score: 64.5,
+      claim_chart: [
+        { feature_id: 'F1', feature_text: 'Sample technical element', status: 'unmatched', similarity: 0.15, best_doc_id: null }
+      ],
+      boosters: [
+        {
+          pivot_id: 'P1',
+          title: 'Closed-Loop Telemetry-Gated Constraint Enforcement',
+          prior_art_limitation: 'Prior systems operate open-loop without hardware ceiling guards.',
+          source_citation: 'Preview Corpus',
+          proposed_modification: 'Enforce real-time telemetry clamping before saturation.',
+          draft_claim_limitation: 'wherein a closed-loop monitor enforces deterministic ceilings',
+          verified_safe: false,
+          collision_docs_found: 0,
+          max_collision_sim: 0.12,
+          projected_score_gain: 0,
+        }
+      ],
+      draft_claims: ['1. (Preview Claim Concept) A system comprising closed-loop hardware telemetry clamping.'],
+      prior_art: [],
+      search_stats: { total_unique_docs: 0, patents_found: 0, papers_found: 0, code_found: 0 },
+      disclaimer: 'Preview sample data only.',
+      markdown: '# Preview Patent Report',
+    });
+  }
+
   return JSON.stringify({ status: "ok" });
 }
 
@@ -344,6 +408,7 @@ window.addEventListener('DOMContentLoaded', async () => {
   setupNavigation();
   setupChatController();
   setupResearchController();
+  setupPatentController();
   setupComputerController();
   setupWorkspaceController();
   setupMemoryController();
@@ -353,6 +418,7 @@ window.addEventListener('DOMContentLoaded', async () => {
   await syncBackendStatus();
   await syncTelemetryData();
   await syncMemoryData();
+  await syncPatentDossiers();
   await loadExplorerPath('.');
   startTelemetryPolling();
 
@@ -451,6 +517,7 @@ function updateTopHeader(viewName) {
   const VIEW_TITLES = {
     chat: 'Chat',
     research: 'Research',
+    patent: 'Patent Lab',
     computer: 'Computer',
     workspace: 'Workspace',
     memory: 'Memory',
@@ -492,6 +559,8 @@ function updateTopHeader(viewName) {
       });
       document.getElementById('btn-hdr-res-new')?.addEventListener('click', closeResearchReportView);
     }
+  } else if (viewName === 'patent') {
+    if (badgeEl) badgeEl.textContent = state.activePatentReport ? state.activePatentReport.profile?.title : 'All-Domain Novelty Engine';
   } else if (viewName === 'computer') {
     if (badgeEl) badgeEl.textContent = state.computerSubtab === 'overview' ? 'Live Telemetry' : 'File Explorer';
     controlsEl.innerHTML = `
@@ -651,7 +720,7 @@ async function handleChatSendMessage() {
   const thinkingId = appendChatThinkingIndicator(prompt);
 
   try {
-    const rawRes = await invoke('ask_robbie', { prompt });
+    const rawRes = await invoke('ask_robbie', { prompt }, update => displayProgress(thinkingId, update));
     let res = {};
     try {
       res = JSON.parse(rawRes);
@@ -736,190 +805,70 @@ function appendChatMessage(role, content, extras = {}) {
   if (viewport) viewport.scrollTop = viewport.scrollHeight;
 }
 
-const activeThinkingTimers = new Map();
+// Each meter measures the current batch. Missing totals stay indeterminate.
+function displayProgress(id, {message, completed = 0, total = 0}) {
+  const label = document.getElementById(id + '-progress-text');
+  const meter = document.getElementById(id + '-progress-meter');
+  const count = document.getElementById(id + '-progress-count');
+  if (!label || !meter || !count) return;
+  label.textContent = label.title = String(message).replace(/\s+/g, ' ').trim();
+  meter.setAttribute?.('aria-label', label.textContent);
+  if (total > 0) {
+    meter.max = total;
+    meter.value = completed;
+    count.textContent = `${completed}/${total} done`;
+  } else {
+    meter.removeAttribute?.('value');
+    count.textContent = '';
+  }
+}
 
-function parsePromptActivityPlan(prompt) {
-  const p = (prompt || '').toLowerCase().trim();
+const busyReports = new Set();
 
-  // Creator / Filmography / Games Catalog
-  const creators = [
-    { key: 'nolan', name: 'Christopher Nolan', type: 'movies', site: 'en.wikipedia.org' },
-    { key: 'fincher', name: 'David Fincher', type: 'movies', site: 'en.wikipedia.org' },
-    { key: 'tarantino', name: 'Quentin Tarantino', type: 'movies', site: 'en.wikipedia.org' },
-    { key: 'scorsese', name: 'Martin Scorsese', type: 'movies', site: 'en.wikipedia.org' },
-    { key: 'spielberg', name: 'Steven Spielberg', type: 'movies', site: 'en.wikipedia.org' },
-    { key: 'cameron', name: 'James Cameron', type: 'movies', site: 'en.wikipedia.org' },
-    { key: 'kubrick', name: 'Stanley Kubrick', type: 'movies', site: 'en.wikipedia.org' },
-    { key: 'villeneuve', name: 'Denis Villeneuve', type: 'movies', site: 'en.wikipedia.org' },
-    { key: 'hitchcock', name: 'Alfred Hitchcock', type: 'movies', site: 'en.wikipedia.org' },
-    { key: 'miyazaki', name: 'Hayao Miyazaki', type: 'movies', site: 'en.wikipedia.org' },
-    { key: 'kojima', name: 'Hideo Kojima', type: 'video games', site: 'en.wikipedia.org' },
-    { key: 'fromsoftware', name: 'FromSoftware', type: 'video games', site: 'en.wikipedia.org' },
-    { key: 'rockstar', name: 'Rockstar Games', type: 'video games', site: 'en.wikipedia.org' },
-    { key: 'bethesda', name: 'Bethesda Game Studios', type: 'video games', site: 'en.wikipedia.org' },
-    { key: 'naughty dog', name: 'Naughty Dog', type: 'video games', site: 'en.wikipedia.org' },
-    { key: 'valve', name: 'Valve', type: 'video games', site: 'en.wikipedia.org' },
-    { key: 'capcom', name: 'Capcom', type: 'video games', site: 'en.wikipedia.org' },
-    { key: 'nintendo', name: 'Nintendo', type: 'video games', site: 'en.wikipedia.org' },
-  ];
-
-  for (const c of creators) {
-    if (p.includes(c.key)) {
-      return {
-        badge: '🌐 WIKIPEDIA SEARCH',
-        badgeClass: 'badge-accent',
-        stages: [
-          `Searching ${c.site} for ${c.name} ${c.type}...`,
-          `Scraping ${c.name} Wikipedia tables & checking chronological releases...`,
-          `Extracting verified catalog items & filtering non-directorial credits...`,
-          `Structuring orderly response with titles & release dates...`,
-        ],
-      };
+function beginReport(id) {
+  busyReports.add(id);
+  const banner = document.getElementById(id + '-progress-bar');
+  if (banner) banner.style.display = 'flex';
+  displayProgress(id, {message: isPreview ? 'Opening sample report' : 'Waiting for Robbie'});
+  const controls = id === 'patent'
+    ? ['btn-patent-boost', 'btn-patent-back', 'btn-start-patent-eval', 'btn-patent-copy-md']
+    : ['btn-start-research', 'btn-report-back', 'btn-report-copy-markdown', 'btn-hdr-res-new'];
+  for (const key of controls) {
+    const control = document.getElementById(key);
+    if (control) control.disabled = true;
+  }
+  return () => {
+    busyReports.delete(id);
+    if (banner) banner.style.display = 'none';
+    for (const key of controls) {
+      const control = document.getElementById(key);
+      if (control) control.disabled = false;
     }
-  }
-
-  // News, Gaming, Updates
-  if (/(gaming|game|news|update|updates|patch|today|release|releases|headlines)/.test(p)) {
-    return {
-      badge: '📰 LIVE WEB NEWS',
-      badgeClass: 'badge-success',
-      stages: [
-        `Searching Google News (news.google.com) & RSS feeds for latest updates...`,
-        `Scanning recent headlines & verifying article publication timestamps...`,
-        `Synthesizing verified news data & grounding source citations...`,
-        `Formatting concise bulletin summary...`,
-      ],
-    };
-  }
-
-  // Recommendations referencing context
-  if (/(recommend|recommendation|which one|should i|best pick|top pick)/.test(p)) {
-    return {
-      badge: '🎯 CONTEXT EVALUATION',
-      badgeClass: 'badge-warning',
-      stages: [
-        `Contextualizing session history & cross-referencing previous turns...`,
-        `Evaluating list items against requested genres & preferences...`,
-        `Formulating analytical recommendation highlights...`,
-      ],
-    };
-  }
-
-  // Open-Domain Facts / Science / Lookups
-  if (/^(why|how|what is|what are|who is|who was|where is|when was|look up|search for|tell me about)/.test(p) || /(black hole|quantum|physics|history|award|oscar|goty|planet|space)/.test(p)) {
-    const cleanSubject = prompt.replace(/^(?:please\s+)?(?:can\s+you\s+)?(?:tell\s+me\s+about|look\s+up|search\s+for|what\s+is|what\s+are|who\s+is|who\s+was|explain)\s+/i, '').trim();
-    const shortSubj = cleanSubject.length > 28 ? cleanSubject.slice(0, 28) + '...' : cleanSubject;
-    return {
-      badge: '🔍 WEB KNOWLEDGE',
-      badgeClass: 'badge-accent',
-      stages: [
-        `Searching Wikipedia & DuckDuckGo for '${shortSubj || prompt.slice(0, 24)}'...'`,
-        `Scraping authoritative references & cross-verifying facts...`,
-        `Contextualizing evidence & verifying factual citations...`,
-        `Synthesizing grounded explanation...`,
-      ],
-    };
-  }
-
-  // System Diagnostics / Telemetry
-  if (/(ram|cpu|gpu|vram|disk|storage|battery|hardware|specs|processes|fps drop|stutter)/.test(p)) {
-    return {
-      badge: '⚡ SYSTEM TELEMETRY',
-      badgeClass: 'badge-accent',
-      stages: [
-        `Querying live hardware telemetry sensors (CPU, RAM, GPU, VRAM)...`,
-        `Inspecting active processes & monitoring memory consumption...`,
-        `Evaluating system performance diagnostics...`,
-      ],
-    };
-  }
-
-  // Python Code Generation
-  if (/(python|code|script|function|class|algorithm|snippet)/.test(p)) {
-    return {
-      badge: '💻 CODE ASSISTANT',
-      badgeClass: 'badge-neutral',
-      stages: [
-        `Analyzing code specification & syntax requirements...`,
-        `Generating clean, modular Python implementation...`,
-        `Formatting syntax-highlighted code block...`,
-      ],
-    };
-  }
-
-  // Default conversational reasoning
-  return {
-    badge: '🧠 REASONING',
-    badgeClass: 'badge-neutral',
-    stages: [
-      `${state.backend?.model || 'Robbie-300M'} is contextualizing session history...`,
-      `Evaluating multi-turn dialogue context & parameters...`,
-      `Formulating response...`,
-    ],
   };
 }
 
-function appendChatThinkingIndicator(prompt) {
+function appendChatThinkingIndicator() {
   const stream = document.getElementById('chat-messages-stream');
   if (!stream) return null;
   const id = `thinking-${Date.now()}`;
-  const plan = parsePromptActivityPlan(prompt);
-  let stageIdx = 0;
-  const startTime = Date.now();
-
   const div = document.createElement('div');
   div.className = 'chat-message assistant';
   div.id = id;
   div.innerHTML = `
     <div class="msg-avatar">R</div>
-    <div class="msg-body" style="color: var(--text-dim); display: flex; flex-direction: column; gap: 6px;">
-      <div style="display: flex; align-items: center; gap: 8px;">
-        <div class="progress-spinner" style="width: 12px; height: 12px;"></div>
-        <span class="badge ${plan.badgeClass}" style="font-size: 10px; padding: 2px 7px; letter-spacing: 0.5px; border-radius: 4px;">${plan.badge}</span>
-        <span class="thinking-elapsed" style="font-size: 11px; color: var(--text-muted); font-family: var(--font-mono);">0.0s</span>
-      </div>
-      <div class="thinking-status-text" style="font-size: 12.5px; color: var(--text-primary); transition: opacity 0.2s ease;">
-        ${escapeHTML(plan.stages[0])}
-      </div>
-    </div>
-  `;
+    <div class="msg-body research-progress-bar" role="status">
+      <progress id="${id}-progress-meter" aria-label="Waiting for Robbie"></progress>
+      <span class="progress-text" id="${id}-progress-text">Waiting for Robbie</span>
+      <span class="progress-count" id="${id}-progress-count"></span>
+    </div>`;
   stream.appendChild(div);
   const viewport = document.getElementById('chat-scroll-viewport');
   if (viewport) viewport.scrollTop = viewport.scrollHeight;
-
-  const timer = setInterval(() => {
-    const el = document.getElementById(id);
-    if (!el) {
-      clearInterval(timer);
-      activeThinkingTimers.delete(id);
-      return;
-    }
-    const elapsedSec = ((Date.now() - startTime) / 1000).toFixed(1);
-    const elapsedEl = el.querySelector('.thinking-elapsed');
-    if (elapsedEl) elapsedEl.textContent = `${elapsedSec}s`;
-
-    if (stageIdx + 1 < plan.stages.length && (Date.now() - startTime) >= (stageIdx + 1) * 900) {
-      stageIdx++;
-      const textEl = el.querySelector('.thinking-status-text');
-      if (textEl) {
-        textEl.textContent = plan.stages[stageIdx];
-      }
-    }
-  }, 250);
-
-  activeThinkingTimers.set(id, timer);
   return id;
 }
 
 function removeChatThinkingIndicator(id) {
-  if (!id) return;
-  const timer = activeThinkingTimers.get(id);
-  if (timer) {
-    clearInterval(timer);
-    activeThinkingTimers.delete(id);
-  }
-  const el = document.getElementById(id);
-  if (el) el.remove();
+  if (id) document.getElementById(id)?.remove();
 }
 
 function renderInlineToolCard(action, data) {
@@ -1013,6 +962,7 @@ function setupResearchController() {
 }
 
 async function handleStartResearch() {
+  if (busyReports.has('research')) return;
   const queryInput = document.getElementById('research-query-input');
   if (!queryInput) return;
   const topic = queryInput.value.trim();
@@ -1024,36 +974,21 @@ async function handleStartResearch() {
   // Show Report View with Progress Banner
   const landing = document.getElementById('research-landing-view');
   const reportView = document.getElementById('research-report-view');
-  const progressBanner = document.getElementById('research-progress-bar');
-  const progressText = document.getElementById('research-progress-text');
+  const finish = beginReport('research');
   const topicLabel = document.getElementById('report-view-topic');
 
   if (landing) landing.style.display = 'none';
   if (reportView) reportView.style.display = 'flex';
-  if (progressBanner) progressBanner.style.display = 'flex';
   if (topicLabel) topicLabel.textContent = topic;
 
-  // Pipeline simulation stages while awaiting IPC response
-  let stage = 1;
-  const stageTimer = setInterval(() => {
-    stage++;
-    if (progressText) {
-      if (stage === 2) progressText.textContent = '2. Fetching & extracting web source documents...';
-      else if (stage === 3) progressText.textContent = '3. Synthesizing evidence & validating citations...';
-    }
-  }, 1200);
-
   try {
-    const rawRes = await invoke('run_research', { topic });
-    clearInterval(stageTimer);
+    const rawRes = await invoke('run_research', { topic, maxSources }, update => displayProgress('research', update));
     let report = {};
     try {
       report = JSON.parse(rawRes);
     } catch {
       report = { topic, summary: rawRes, markdown: rawRes, sources: [] };
     }
-
-    if (progressBanner) progressBanner.style.display = 'none';
 
     // Store in State
     state.activeReport = report;
@@ -1064,12 +999,12 @@ async function handleStartResearch() {
     renderResearchShelf();
     updateTopHeader('research');
   } catch (err) {
-    clearInterval(stageTimer);
-    if (progressBanner) progressBanner.style.display = 'none';
     const article = document.getElementById('report-article-content');
     if (article) {
       article.innerHTML = `<h3>Research Execution Failed</h3><p style="color: var(--color-error);">${escapeHTML(err.message || err)}</p>`;
     }
+  } finally {
+    finish();
   }
 }
 
@@ -1154,6 +1089,7 @@ function highlightSourceCard(id) {
 }
 
 function closeResearchReportView() {
+  if (busyReports.has('research')) return;
   state.activeReport = null;
   const landing = document.getElementById('research-landing-view');
   const reportView = document.getElementById('research-report-view');
@@ -1196,6 +1132,297 @@ function renderResearchShelf() {
     });
     grid.appendChild(card);
   });
+}
+
+// ============================================================================
+// 7B. View 2B: Patent Lab Workspace Controller
+// ============================================================================
+function setupPatentController() {
+  const btnScanCurrent = document.getElementById('btn-patent-scan-current');
+  const btnStart = document.getElementById('btn-start-patent-eval');
+  const btnBack = document.getElementById('btn-patent-back');
+  const btnBoost = document.getElementById('btn-patent-boost');
+  const btnCopyMd = document.getElementById('btn-patent-copy-md');
+  const wsInput = document.getElementById('patent-workspace-input');
+
+  btnScanCurrent?.addEventListener('click', () => {
+    if (wsInput) wsInput.value = '.';
+    showToast('Workspace path set to current project root (.)');
+  });
+
+  btnStart?.addEventListener('click', handleEvaluatePatent);
+  btnBack?.addEventListener('click', closePatentReportView);
+  btnBoost?.addEventListener('click', handleBoostPatent);
+
+  btnCopyMd?.addEventListener('click', () => {
+    const rep = state.activePatentReport;
+    if (!rep) return;
+    const text = rep.markdown || JSON.stringify(rep, null, 2);
+    copyToClipboard(text, 'Patent report copied to clipboard.');
+  });
+}
+
+async function syncPatentDossiers() {
+  try {
+    const raw = await invoke('list_patent_dossiers', {});
+    const parsed = JSON.parse(raw);
+    state.patentDossiers = Array.isArray(parsed.dossiers) ? parsed.dossiers : [];
+    renderPatentDossiersShelf();
+  } catch (err) {
+    console.debug('[PatentLab] Dossier sync skipped:', err?.message || err);
+  }
+}
+
+async function handleEvaluatePatent() {
+  if (busyReports.has('patent')) return;
+  const titleEl = document.getElementById('patent-title-input');
+  const domainEl = document.getElementById('patent-domain-select');
+  const depthEl = document.getElementById('patent-depth-select');
+  const wsEl = document.getElementById('patent-workspace-input');
+  const descEl = document.getElementById('patent-desc-input');
+
+  const title = titleEl?.value.trim() || null;
+  const domain = domainEl?.value.trim() || null;
+  const depth = depthEl?.value || 'deep';
+  const workspacePath = wsEl?.value.trim() || null;
+  const description = descEl?.value.trim() || null;
+
+  if (!description && !workspacePath) {
+    showToast('Enter a project description or a workspace path.');
+    return;
+  }
+
+  const landing = document.getElementById('patent-landing-view');
+  const reportView = document.getElementById('patent-report-view');
+  const finish = beginReport('patent');
+  const titleLabel = document.getElementById('patent-view-title');
+
+  if (landing) landing.style.display = 'none';
+  if (reportView) reportView.style.display = 'flex';
+  if (titleLabel) titleLabel.textContent = title || workspacePath || 'Evaluating Invention…';
+
+  const results = document.getElementById('patent-results-scroll');
+  if (results) results.style.display = 'none';
+  try {
+    const rawRes = await invoke('evaluate_patent', {
+      title,
+      description,
+      workspace_path: workspacePath,
+      domain,
+      depth,
+      auto_boost: true,
+    }, update => displayProgress('patent', update));
+
+    const report = JSON.parse(rawRes);
+    state.activePatentReport = report;
+    renderPatentReport(report);
+    displayProgress('patent', {message: 'Refreshing saved reports'});
+    await syncPatentDossiers();
+    updateTopHeader('patent');
+  } catch (err) {
+    if (landing) landing.style.display = 'flex';
+    if (reportView) reportView.style.display = 'none';
+    showToast(`Patent evaluation failed: ${err.message || err}`);
+  } finally {
+    finish();
+    if (results) results.style.display = '';
+  }
+}
+
+async function handleBoostPatent() {
+  if (busyReports.has('patent')) return;
+  const rep = state.activePatentReport;
+  if (!rep || !rep.dossier_id) return;
+  const finish = beginReport('patent');
+
+  try {
+    const raw = await invoke('boost_patent', {
+      dossier_id: rep.dossier_id,
+      feature_id: document.getElementById('patent-feature')?.value || '',
+      revision: document.getElementById('patent-revision')?.value?.trim() || '',
+    }, update => displayProgress('patent', update));
+    const updated = JSON.parse(raw);
+    state.activePatentReport = updated;
+    renderPatentReport(updated);
+    displayProgress('patent', {message: 'Refreshing saved reports'});
+    await syncPatentDossiers();
+    showToast('Prior-art review updated.');
+  } catch (err) {
+    showToast(`Boost failed: ${err.message || err}`);
+  } finally {
+    finish();
+  }
+}
+
+function renderPatentReport(report) {
+  const titleLabel = document.getElementById('patent-view-title');
+  const cpcBadge = document.getElementById('patent-view-cpcs');
+  const scoreMain = document.getElementById('patent-score-main');
+  const scoreBand = document.getElementById('patent-score-band');
+  const scoreBoosted = document.getElementById('patent-score-boosted');
+  const scoreDelta = document.getElementById('patent-score-delta');
+  const pillarsCard = document.getElementById('patent-pillars-card');
+  const chartTbody = document.getElementById('patent-chart-tbody');
+  const boostersList = document.getElementById('patent-boosters-list');
+  const claimsList = document.getElementById('patent-claims-list');
+  const priorArtList = document.getElementById('patent-priorart-list');
+  const disclaimerEl = document.getElementById('patent-disclaimer-text');
+
+  const s = report.score || {};
+  const comparison = report.comparison;
+  const screened = report.evidence_version === 2 && s.evidence_status === 'screened';
+  const compared = screened && comparison?.status === 'compared' && Number.isFinite(comparison.delta);
+  const select = document.getElementById('patent-feature');
+  const edit = document.getElementById('patent-revision');
+  const detail = document.getElementById('patent-comparison');
+  if (select) {
+    select.innerHTML = (report.claim_chart || []).map(row =>
+      `<option value="${escapeHTML(row.feature_id)}">${escapeHTML(row.feature_id + ' - ' + row.feature_text)}</option>`
+    ).join('');
+    if (comparison) select.value = comparison.feature_id;
+  }
+  if (edit) edit.value = comparison?.revision || '';
+  if (detail) detail.textContent = comparison?.match?.best_doc_id
+    ? `Revised ${comparison.feature_id} closest passage (${comparison.match.best_doc_id}): ${comparison.match.matched_excerpt}`
+    : '';
+
+  if (detail && comparison?.support?.length) {
+    const source = comparison.support[0];
+    detail.textContent += ` Changed terms appear in ${source.best_doc_id}: ${source.matched_excerpt}`;
+  }
+  if (detail && report.evidence_version === 2) {
+    const stats = report.search_stats || {};
+    detail.textContent = [`${stats.scored_documents || 0} sources with claims or body text. ${stats.discovery_only || 0} search-only results excluded.`,
+      ...(report.profile?.document_warnings || []), detail.textContent].join(' ');
+  }
+  if (titleLabel) titleLabel.textContent = report.profile?.title || 'Patent Evaluation';
+  if (cpcBadge) cpcBadge.textContent = `CPC: ${(report.profile?.cpc_codes || []).join(', ') || 'General'}`;
+  if (scoreMain) scoreMain.textContent = screened ? `${s.overall_score.toFixed(1)}/100` : 'N/A';
+  if (scoreBand) scoreBand.textContent = report.evidence_version === 2 ? s.patentability_band : 'Start a new evaluation for document scoring';
+  if (scoreBoosted) scoreBoosted.textContent = compared ? `${report.boosted_score.toFixed(1)}/100` : 'N/A';
+  if (scoreDelta) scoreDelta.textContent = compared
+    ? `${comparison.delta > 0 ? '+' : ''}${comparison.delta.toFixed(1)} points on the same references`
+    : comparison ? (comparison.reason || 'Insufficient evidence for comparison') : 'Enter a revised feature to compare';
+
+  if (pillarsCard) {
+    const pillars = [
+      ['Closest overlap', 100 * (s.killer_reference_coverage || 0)],
+      ['Combined overlap', 100 * (s.combined_top3_coverage || 0)],
+    ];
+    pillarsCard.innerHTML = pillars.map(([label, val]) => `
+      <div class="patent-pillar-row">
+        <span>${escapeHTML(label)}</span>
+        <div class="meter-bar-track"><div class="meter-bar-fill" style="width: ${Math.min(100, Math.round(val))}%;"></div></div>
+        <span class="telemetry-pct">${Number(val).toFixed(0)}%</span>
+      </div>
+    `).join('');
+  }
+
+  if (chartTbody) {
+    const rows = report.claim_chart || [];
+    chartTbody.innerHTML = rows.map(fm => {
+      const refHtml = fm.best_doc_id
+        ? `<a href="${escapeHTML(fm.best_doc_url || '#')}" target="_blank" rel="noopener noreferrer">${escapeHTML(fm.best_doc_id)}</a> (${Math.round((fm.similarity || 0) * 100)}%)`
+        : 'No matching passage';
+      const st = s.evidence_status ? String(fm.status || 'unassessed').toLowerCase() : 'legacy';
+      return `
+        <tr>
+          <td><strong>${escapeHTML(fm.feature_id)}</strong></td>
+          <td>${escapeHTML(fm.feature_text)}<br><small>${escapeHTML(fm.origin || "")}</small></td>
+          <td><span class="patent-status-badge badge-${escapeHTML(st.replaceAll(" ", "-"))}">${escapeHTML(st.toUpperCase())}</span></td>
+          <td>${refHtml} ${escapeHTML(fm.matched_section || "")}<br>${escapeHTML(fm.matched_excerpt || "")}</td>
+        </tr>
+      `;
+    }).join('');
+  }
+
+  if (boostersList) {
+    const boosters = s.evidence_status ? report.boosters || [] : [];
+    boostersList.innerHTML = boosters.length ? boosters.map(b => `
+      <div class="patent-booster-card">
+        <div style="display:flex;justify-content:space-between;align-items:center;margin-bottom:4px;">
+          <strong>[${escapeHTML(b.pivot_id)}] ${escapeHTML(b.title)}</strong>
+          <span class="badge badge-neutral">${escapeHTML(b.verification_status || 'Unverified')}</span>
+        </div>
+        <div><strong>Matched passage (${escapeHTML((b.target_features || []).join(', '))}, ${escapeHTML(b.source_citation || '')}):</strong> ${escapeHTML(b.prior_art_limitation || '')}</div>
+        ${(b.evidence || []).map(e => `<div>Possible overlap with ${escapeHTML(e.doc_id)}: ${escapeHTML(e.excerpt)}</div>`).join('')}
+        <div><strong>Pivot:</strong> ${escapeHTML(b.proposed_modification || '')}</div>
+        <div style="color:var(--text-dim);margin-top:4px;font-family:var(--font-mono);font-size:11px;">Claim element: "${escapeHTML(b.draft_claim_limitation || '')}"</div>
+      </div>
+    `).join('') : '<div class="empty-shelf-message">No boosters generated.</div>';
+  }
+
+  if (claimsList) {
+    const claims = report.draft_claims || [];
+    claimsList.innerHTML = claims.map(c => `<li>${escapeHTML(c)}</li>`).join('');
+  }
+
+  if (priorArtList) {
+    const docs = (report.prior_art || []).slice(0, 12);
+    priorArtList.innerHTML = docs.length ? docs.map(d => `
+      <div class="patent-priorart-item">
+        <div style="display:flex;justify-content:space-between;gap:8px;">
+          <strong>${escapeHTML(d.doc_id)} (${escapeHTML(d.doc_type)})</strong>
+          <span>${escapeHTML(d.publication_date || '')}</span>
+        </div>
+        <div><a href="${escapeHTML(d.url || '#')}" target="_blank" rel="noopener noreferrer">${escapeHTML(d.title || '')}</a></div>
+        <div style="color:var(--text-secondary);margin-top:3px;">${(d.claims?.length || d.body?.length) ? `${d.claims?.length || 0} claims, ${d.body?.length || 0} body passages` : 'Search result only - excluded from score'}</div>
+      </div>
+    `).join('') : '<div class="empty-shelf-message">No prior-art records returned.</div>';
+  }
+
+  if (disclaimerEl) disclaimerEl.textContent = report.disclaimer || '';
+}
+
+function renderPatentDossiersShelf() {
+  const grid = document.getElementById('patent-dossiers-grid');
+  const countBadge = document.getElementById('patent-dossiers-count');
+  if (!grid) return;
+
+  const list = state.patentDossiers || [];
+  if (countBadge) countBadge.textContent = `${list.length} Dossiers`;
+  if (!list.length) {
+    grid.innerHTML = '<div class="empty-shelf-message">No patent evaluations saved yet. Describe an invention or scan a workspace above.</div>';
+    return;
+  }
+
+  grid.innerHTML = '';
+  list.forEach(d => {
+    const card = document.createElement('div');
+    card.className = 'research-history-card';
+    card.innerHTML = `
+      <div>
+        <div class="rh-topic">${escapeHTML(d.title)}</div>
+        <div class="rh-meta">${d.prior_art_count || 0} references</div>
+      </div>
+      <button class="btn-secondary-xs">Open Dossier</button>
+    `;
+    card.addEventListener('click', async () => {
+      try {
+        const raw = await invoke('get_patent_dossier', { dossier_id: d.dossier_id });
+        const rep = JSON.parse(raw);
+        state.activePatentReport = rep;
+        const landing = document.getElementById('patent-landing-view');
+        const reportView = document.getElementById('patent-report-view');
+        if (landing) landing.style.display = 'none';
+        if (reportView) reportView.style.display = 'flex';
+        renderPatentReport(rep);
+        updateTopHeader('patent');
+      } catch (err) {
+        showToast(`Could not load dossier: ${err.message || err}`);
+      }
+    });
+    grid.appendChild(card);
+  });
+}
+
+function closePatentReportView() {
+  state.activePatentReport = null;
+  const landing = document.getElementById('patent-landing-view');
+  const reportView = document.getElementById('patent-report-view');
+  if (landing) landing.style.display = 'flex';
+  if (reportView) reportView.style.display = 'none';
+  updateTopHeader('patent');
 }
 
 // ============================================================================
@@ -2221,6 +2448,9 @@ function renderMarkdown(md) {
 
   // 6. Inline Code
   out = out.replace(/`([^`]+)`/gim, '<code class="chat-inline-code">$1</code>');
+
+  // 6b. Safe HTTPS/HTTP Markdown Links (input is already HTML-escaped)
+  out = out.replace(/\[([^\]]+)\]\((https?:\/\/[^\s)]+)\)/g, '<a href="$2" target="_blank" rel="noopener noreferrer" class="chat-md-link">$1</a>');
 
   // 7. Lists
   // Numbered list items

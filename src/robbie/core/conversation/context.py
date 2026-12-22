@@ -56,7 +56,8 @@ class ConversationContext:
     """
 
     NAME_PATTERNS = [
-        re.compile(r"(?:my name is|i am|call me|name's)\s+([A-Za-z]+)", re.IGNORECASE),
+        re.compile(r"(?:my name is|call me|name's)\s+([A-Za-z]+)", re.IGNORECASE),
+        re.compile(r"^(?i:i am)\s+([A-Z][a-z]+)[!.]?$"),
         re.compile(r"^([A-Za-z]+)\s+here\.?$", re.IGNORECASE),
     ]
 
