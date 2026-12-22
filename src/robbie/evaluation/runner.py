@@ -24,15 +24,34 @@ class SuiteReport:
     all_passed: bool
 
     def to_markdown(self) -> str:
+        if self.all_passed:
+            overall_status = "PASS ✅"
+        elif self.model.skipped and self.research.passed and self.computer.passed:
+            overall_status = "INCOMPLETE (Model benchmark skipped — no engine provided)"
+        else:
+            overall_status = "FAIL ❌"
+
         lines = [
             "# Project Robbie — System Evaluation Scorecard",
-            f"*Generated at: {time.ctime(self.timestamp)} | Overall Status: {'PASS ✅' if self.all_passed else 'FAIL ❌'}*\n",
+            f"*Generated at: {time.ctime(self.timestamp)} | Overall Status: {overall_status}*\n",
             "## 1. Conversational Model Benchmarks",
-            f"• **Distinct-1 Diversity:** {self.model.distinct_1:.3f}",
-            f"• **Distinct-2 Diversity:** {self.model.distinct_2:.3f}",
-            f"• **Throughput:** {self.model.tokens_per_second:.1f} tokens/sec",
-            f"• **Multi-Turn Context Recall:** {self.model.context_recall_rate * 100:.1f}%",
-            f"• **Status:** {'PASS ✅' if self.model.passed else 'FAIL ❌'}\n",
+        ]
+        if self.model.skipped:
+            reason = self.model.details.get("reason", "No chat engine provided.")
+            lines.extend([
+                "• **Status:** SKIPPED (no model engine provided)",
+                f"• **Reason:** {reason}\n",
+            ])
+        else:
+            lines.extend([
+                f"• **Distinct-1 Diversity:** {self.model.distinct_1:.3f}",
+                f"• **Distinct-2 Diversity:** {self.model.distinct_2:.3f}",
+                f"• **Throughput:** {self.model.tokens_per_second:.1f} tokens/sec",
+                f"• **Multi-Turn Context Recall:** {self.model.context_recall_rate * 100:.1f}%",
+                f"• **Status:** {'PASS ✅' if self.model.passed else 'FAIL ❌'}\n",
+            ])
+
+        lines.extend([
             "## 2. Research Pipeline Benchmarks",
             f"• **Queries Evaluated:** {self.research.queries_evaluated}",
             f"• **Citation Validity Rate:** {self.research.citation_validity_rate * 100:.1f}% grounded",
@@ -44,7 +63,7 @@ class SuiteReport:
             f"• **Process Monitor & Memory Order:** {'PASS ✅' if self.computer.processes_passed else 'FAIL ❌'}",
             f"• **Read-Only & Sandbox Safety:** {'PASS ✅' if self.computer.safety_policy_passed else 'FAIL ❌'}",
             f"• **Status:** {'PASS ✅' if self.computer.passed else 'FAIL ❌'}",
-        ]
+        ])
         return "\n".join(lines)
 
 
@@ -60,17 +79,21 @@ class RobbieEvaluationSuite:
         tool_manager: Optional[ComputerToolManager] = None,
     ) -> SuiteReport:
         """Run all test suites and generate unified scorecard."""
-        # 1. Model evaluation (or stub if engine omitted)
+        # 1. Model evaluation (honestly report SKIPPED when no engine is supplied)
         if engine is not None:
             model_res = ModelEvaluator.run_benchmark(engine)
         else:
             model_res = ModelEvaluationResult(
-                distinct_1=0.85,
-                distinct_2=0.98,
-                tokens_per_second=24.5,
-                context_recall_rate=1.0,
-                scenarios_tested=4,
-                passed=True,
+                distinct_1=0.0,
+                distinct_2=0.0,
+                tokens_per_second=0.0,
+                context_recall_rate=0.0,
+                scenarios_tested=0,
+                passed=False,
+                skipped=True,
+                details={
+                    "reason": "No chat engine provided; pass engine=<ChatEngine> to run model benchmarks.",
+                },
             )
 
         # 2. Research pipeline evaluation
@@ -82,7 +105,12 @@ class RobbieEvaluationSuite:
         tm = tool_manager or ComputerToolManager(read_only=True)
         computer_res = ComputerAwarenessEvaluator.run_benchmark(ca, tm)
 
-        all_passed = model_res.passed and research_res.passed and computer_res.passed
+        all_passed = (
+            (not model_res.skipped)
+            and model_res.passed
+            and research_res.passed
+            and computer_res.passed
+        )
 
         return SuiteReport(
             timestamp=time.time(),

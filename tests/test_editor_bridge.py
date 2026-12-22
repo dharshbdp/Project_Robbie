@@ -184,3 +184,84 @@ def test_failed_batch_does_not_emit_completion():
             if item == "second":
                 raise ValueError("stopped")
     assert [event["completed"] for event in events] == [0, 1]
+
+
+def test_scratchpad_strips_secrets_uses_temp_cwd_and_caps_output(bridge, monkeypatch):
+    monkeypatch.setenv("OPENAI_API_KEY", "super-secret-value")
+    monkeypatch.setenv("ROBBIE_TEST_SECRET", "another-secret")
+    code = (
+        "import os, sys\n"
+        "print('OPENAI=' + str(os.environ.get('OPENAI_API_KEY')))\n"
+        "print('ROBBIE=' + str(os.environ.get('ROBBIE_TEST_SECRET')))\n"
+        "print('CWD=' + os.getcwd())\n"
+        "print('STDIN=' + sys.stdin.read())\n"
+        "print('A' * 120_000)\n"
+    )
+    result = bridge.handle_execute({"code": code})
+    assert result["success"] is True
+    assert "OPENAI=None" in result["stdout"]
+    assert "ROBBIE=None" in result["stdout"]
+    assert f"CWD={bridge.PROJECT_ROOT}" not in result["stdout"]
+    assert "STDIN=" in result["stdout"]
+    assert "output truncated" in result["stdout"]
+    assert len(result["stdout"]) < 101_000
+
+
+def test_load_checkpoint_safely_uses_weights_only_and_refuses_unsafe_fallback(bridge, monkeypatch, capsys, tmp_path):
+    from contextlib import contextmanager
+    from types import SimpleNamespace
+
+    class DummyConfig:
+        pass
+
+    calls = []
+    entered = []
+
+    @contextmanager
+    def fake_safe_globals(types):
+        entered.append(list(types))
+        yield
+
+    def fake_load_ok(path, map_location="cpu", weights_only=True):
+        calls.append((path, map_location, weights_only))
+        return {"ok": True}
+
+    fake_torch_ok = SimpleNamespace(
+        serialization=SimpleNamespace(safe_globals=fake_safe_globals),
+        load=fake_load_ok,
+    )
+    ckpt = tmp_path / "model.pt"
+    ckpt.touch()
+    assert bridge._load_checkpoint_safely(ckpt, fake_torch_ok, DummyConfig) == {"ok": True}
+    assert entered == [[DummyConfig]]
+    assert calls == [(ckpt, "cpu", True)]
+
+    fallback_calls = []
+
+    def fake_load_fail_safe(path, map_location="cpu", weights_only=True):
+        fallback_calls.append(weights_only)
+        if weights_only:
+            raise RuntimeError("unsupported global")
+        return {"legacy": True}
+
+    fake_torch_fail = SimpleNamespace(
+        serialization=SimpleNamespace(safe_globals=fake_safe_globals),
+        load=fake_load_fail_safe,
+    )
+    monkeypatch.delenv("ROBBIE_ALLOW_UNSAFE_CHECKPOINT", raising=False)
+    with pytest.raises(ValueError, match="ROBBIE_ALLOW_UNSAFE_CHECKPOINT"):
+        bridge._load_checkpoint_safely(ckpt, fake_torch_fail, DummyConfig)
+    assert fallback_calls == [True]
+
+    monkeypatch.setenv("ROBBIE_ALLOW_UNSAFE_CHECKPOINT", "1")
+    assert bridge._load_checkpoint_safely(ckpt, fake_torch_fail, DummyConfig) == {"legacy": True}
+    assert fallback_calls == [True, True, False]
+    assert "unsafe pickle checkpoint loading" in capsys.readouterr().err
+
+
+def test_handle_files_blocks_reads_outside_project_root(bridge, tmp_path):
+    outside = tmp_path / "outside.txt"
+    outside.write_text("external data", encoding="utf-8")
+    res = bridge.handle_files({"action": "read", "path": str(outside)})
+    assert res["success"] is False
+    assert "outside allowed workspace roots" in res["error"].lower()
